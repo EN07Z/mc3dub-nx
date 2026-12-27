@@ -16,12 +16,6 @@ The Switch build can play towards the end until 100% career progress. Playing re
 
 <p align="center"><img src="assets/switch.png" alt="Midnight Club 3: DUB Edition" width="450"></p>
 
-## Platforms
-
-| Platform        | Support | Tested | Hardware |
-| --------------- | ------- | ------ | -------- |
-| Nintendo Switch | ✅       | 21.0.0 | V1       |
-
 ## Supported Editions
 
 | File                   | Game                               | Edition                                                 |
