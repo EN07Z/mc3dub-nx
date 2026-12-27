@@ -8,7 +8,7 @@ Organised after the release of [nfsu2-sw](https://github.com/antoxa2584x/nfsu2-s
 > **No game data is included.** You need your own copy of the Xbox disc.
 >
 
-## ✨ Status
+## Status
 
 The Switch build can play towards the end until 100% career progress. Playing requires maximum overclock with the game running at 20-25 FPS of the game's maximum 30 FPS. Improvements are focused on performance.
 
