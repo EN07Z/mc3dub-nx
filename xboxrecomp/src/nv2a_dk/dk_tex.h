@@ -1,0 +1,97 @@
+/*
+ * dk_tex.h -- Texture cache, descriptor sets and sampler cache for Deko3D.
+ */
+#ifndef NV2A_DK_TEX_H
+#define NV2A_DK_TEX_H
+
+#include <deko3d.h>
+#include <stdint.h>
+
+#define DK_MAX_IMG_DESCS  2048u
+#define DK_MAX_SAMP_DESCS 256u
+
+typedef struct DkTexCache DkTexCache;
+
+/* Simple linear allocator over a large DkImage MemBlock. */
+typedef struct {
+    DkDevice   dev;
+    DkMemBlock mem;
+    uint32_t   size;
+    uint32_t   off;
+} DkImgPool;
+
+int      dk_img_pool_init(DkImgPool *p, DkDevice dev, uint32_t size);
+void     dk_img_pool_destroy(DkImgPool *p);
+uint32_t dk_img_pool_alloc(DkImgPool *p, uint32_t sz, uint32_t align);
+void     dk_img_pool_reset(DkImgPool *p);
+
+/* Upload ring (CPU-uncached, GPU-cached) for staging textures, vertices, indices, UBOs. */
+typedef struct {
+    DkMemBlock mem;
+    uint8_t   *cpu;
+    DkGpuAddr  gpu;
+    uint32_t   size;
+    uint32_t   off;
+    uint32_t   slot_base;
+    uint32_t   slot_size;
+} DkUploadRing;
+
+int      dk_upload_init(DkUploadRing *r, DkDevice dev, uint32_t total_size, uint32_t slots);
+void     dk_upload_destroy(DkUploadRing *r);
+void     dk_upload_begin_slot(DkUploadRing *r, uint32_t slot);
+void    *dk_upload_alloc(DkUploadRing *r, uint32_t size, uint32_t align, DkGpuAddr *out_gpu);
+
+typedef struct DkTexEntry {
+    uint32_t    va;
+    uint32_t    pal_va;
+    uint32_t    fmt;
+    uint32_t    w, h, levels;
+    uint32_t    is_cube;
+    uint64_t    hash;
+    uint32_t    desc_id;
+    uint32_t    last_used;
+    DkImage     img;
+    DkImageView view;
+} DkTexEntry;
+
+int  dk_tex_cache_init(DkTexCache **out, DkDevice dev, DkImgPool *img_pool,
+                       DkMemBlock desc_mem, uint32_t img_desc_off, uint32_t samp_desc_off);
+void dk_tex_cache_destroy(DkTexCache *tc);
+
+/* Bind the descriptor sets once per command buffer. */
+void dk_tex_bind_sets(DkTexCache *tc, DkCmdBuf cb);
+
+/* Allocate an image descriptor slot (for render targets, movie planes, etc.). */
+uint32_t dk_tex_alloc_desc(DkTexCache *tc);
+void     dk_tex_write_img_desc(DkTexCache *tc, uint32_t desc_id, const DkImageView *view);
+
+/* Get/create a cached sampler descriptor ID for the given NV2A/explicit settings. */
+uint32_t dk_tex_get_sampler(DkTexCache *tc, DkFilter min_f, DkFilter mag_f,
+                            DkMipFilter mip_f, DkWrapMode wu, DkWrapMode wv,
+                            float max_aniso, float lod_bias);
+
+/* 1x1 white fallback descriptor (never NULL). */
+uint32_t dk_tex_white_desc(DkTexCache *tc);
+uint32_t dk_tex_default_sampler(DkTexCache *tc);
+
+/* Resolve & upload (if new/changed) an NV2A texture stage `st` from regs `r`.
+ * Returns DkResHandle combining image + sampler IDs. */
+DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
+                              const uint32_t *r, int st,
+                              uint32_t tex_va, uint32_t pal_va,
+                              uint32_t frame_id,
+                              int mips_on, float aniso, float lod_bias,
+                              float out_scale[2]);
+
+/* Upload a raw RGBA8 image into an existing DkImage via staging buffer. */
+int dk_tex_upload_rgba(DkCmdBuf cb, DkUploadRing *up, const DkImageView *dst,
+                       const void *pixels, uint32_t w, uint32_t h, uint32_t row_bytes);
+
+/* Upload a raw R8 image (e.g. movie Y/U/V plane). */
+int dk_tex_upload_r8(DkCmdBuf cb, DkUploadRing *up, const DkImageView *dst,
+                     const void *pixels, uint32_t w, uint32_t h, uint32_t stride);
+
+/* Ensure the 1x1 white texture upload has been recorded once. */
+void dk_tex_ensure_uploaded(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up);
+
+#endif /* NV2A_DK_TEX_H */

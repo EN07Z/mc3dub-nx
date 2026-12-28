@@ -41,13 +41,11 @@ KNOWN=$(sed -n 's/.*X("\([a-z0-9_-]*\)".*/\1/p' "$MC3_CONFIG/xbe_editions.h" | t
 case " $KNOWN " in *" $EDITION "*) ;; *) mc3_fail "EDITION=$EDITION is not in config/$MC3_GAME/xbe_editions.h (there: $KNOWN)";; esac
 NRO_NAME="$MC3_SD_DIR-$EDITION"
 SUFFIX=""
-ARGS=(-DMC3_VULKAN=OFF)
-if [ "${VULKAN:-0}" = "1" ]; then
-    SUFFIX="-vk"; NRO_NAME="$NRO_NAME-vulkan"
-    NVK_SDK="${NVK_SDK:-$MC3_WORK/deps/mesa-sdk/usr/local}"
-    GLSLANG_DIR="${GLSLANG_DIR:-$MC3_WORK/deps/glslang-switch}"
-    [ -d "$NVK_SDK" ] || mc3_fail "VULKAN=1 needs mesa-switch NVK in $NVK_SDK"
-    ARGS=(-DMC3_VULKAN=ON -DNVK_SDK="$NVK_SDK" -Dglslang_DIR="$GLSLANG_DIR/lib/cmake/glslang")
+if [ "${GL:-0}" = "1" ]; then
+    SUFFIX="-gl"; NRO_NAME="$NRO_NAME-gl"
+    ARGS=(-DMC3_DEKO3D=OFF -DMC3_VULKAN=OFF)
+else
+    ARGS=(-DMC3_DEKO3D=ON -DMC3_VULKAN=OFF)
 fi
 BUILD="${BUILD_DIR:-$MC3_WORK/build-switch$SUFFIX}"
 # A work/ shared between machines (the Linux VM sees the repo at
@@ -156,6 +154,11 @@ elif [ -f "$TEMPLATE" ]; then
     echo "  settings: the template staged (all defaults; copy it to switch/${MC3_APP}_env.txt to keep your own)"
 fi
 [ -f "$TEMPLATE" ] && cp "$TEMPLATE" "$DEST/${MC3_APP}_env.example.txt"
+if [ "${GL:-0}" != "1" ] && [ -f "$MC3_WORK/shaders/mc3dub.dkpk" ]; then
+    mkdir -p "$DEST/shaders"
+    cp "$MC3_WORK/shaders/mc3dub.dkpk" "$DEST/shaders/mc3dub.dkpk"
+    echo "  shaders: shaders/mc3dub.dkpk staged ($(stat -c %s "$DEST/shaders/mc3dub.dkpk") bytes)"
+fi
 echo
 echo "staged $DEST"
 echo "  $NRO_NAME.nro $(stat -c %s "$DEST/$NRO_NAME.nro") bytes, ELF kept as $ELF_KEEP"

@@ -70,8 +70,20 @@ set(MC3_APP "${_app}" CACHE STRING "Application name: the NRO, the executable an
 set(MC3_SD_DIR "${_app}-nx" CACHE STRING "Switch data directory, sdmc:/switch/<this>")
 set(XBOXRECOMP_APP_NAME "${MC3_SD_DIR}" CACHE STRING "" FORCE)
 
+# Native Deko3D renderer on Switch (default ON: no Mesa/EGL/GL/drm_nouveau).
+# Set -DMC3_DEKO3D=OFF temporarily for OpenGL comparison builds.
+if(NINTENDO_SWITCH)
+    option(MC3_DEKO3D "Render with native Deko3D on Switch (no Mesa/EGL/GL)" ON)
+else()
+    set(MC3_DEKO3D OFF CACHE BOOL "Deko3D is Switch-only" FORCE)
+endif()
+set(XBOXRECOMP_DEKO3D ${MC3_DEKO3D} CACHE BOOL "" FORCE)
+
 # Vulkan (nv2a_vk; NVK on the Switch) instead of OpenGL (nv2a_gl).
 option(MC3_VULKAN "Render with Vulkan instead of OpenGL" OFF)
+if(MC3_DEKO3D)
+    set(MC3_VULKAN OFF CACHE BOOL "" FORCE)
+endif()
 set(XBOXRECOMP_VULKAN ${MC3_VULKAN} CACHE BOOL "" FORCE)
 
 # Windows: the same renderer and SDL host as Linux and macOS, not the
@@ -169,7 +181,9 @@ END
         target_sources(${PROJECT_NAME} PRIVATE "${_rc}")
     endif()
 endif()
-if(MC3_VULKAN)
+if(MC3_DEKO3D)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE MC3_DEKO3D=1)
+elseif(MC3_VULKAN)
     target_compile_definitions(${PROJECT_NAME} PRIVATE MC3_VULKAN=1)
 endif()
 
@@ -245,7 +259,9 @@ if(NINTENDO_SWITCH)
     set(MC3_SWITCH_ICON "" CACHE FILEPATH
         "256x256 baseline JPEG icon (switch/build.sh: from config/<game>/app.env APP_ICON; libnx default when empty)")
 
-    if(MC3_VULKAN)
+    if(MC3_DEKO3D)
+        target_link_libraries(${PROJECT_NAME} PRIVATE deko3d stdc++ nx m)
+    elseif(MC3_VULKAN)
         target_link_libraries(${PROJECT_NAME} PRIVATE nx m)    # NVK comes with nv2a_vk
     else()
         # stdc++ after Mesa: its GLSL compiler is C++, and with FFmpeg's static

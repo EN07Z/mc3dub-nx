@@ -116,6 +116,22 @@ extern void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val,
 #define APU_BASE 0xFE800000u
 #define APU_END  0xFE880000u
 
+#if defined(MC3_DEKO3D)
+#  include "nv2a_dk.h"
+void nv2a_gl_prewarm_start(void) { nv2a_dk_prewarm_start(); }
+void nv2a_gl_fill_hold(int d) { nv2a_dk_fill_hold(d); }
+void nv2a_gl_fill_freeze(int d) { nv2a_dk_fill_freeze(d); }
+uint32_t nv2a_gl_frame_count(void) { return nv2a_dk_frame_count(); }
+void nv2a_gl_queue_stats(double s, int *i, int *w) { nv2a_dk_queue_stats(s, i, w); }
+void nv2a_gl_prof_stats(double s, char *o, size_t n) { nv2a_dk_prof_stats(s, o, n); }
+void nv2a_gl_movie_frame(uint32_t va, uint32_t w, uint32_t h,
+                         const uint8_t *y, int ys, const uint8_t *u, int us,
+                         const uint8_t *v, int vs, const float m[12], float a)
+{ nv2a_dk_movie_frame(va, w, h, y, ys, u, us, v, vs, m, a); }
+void nv2a_gl_movie_end(uint32_t va) { nv2a_dk_movie_end(va); }
+int  nv2a_gl_movie_shown(uint32_t va) { return nv2a_dk_movie_shown(va); }
+#endif
+
 static bool env_is(const char *name, const char *value)
 {
     const char *v = getenv(name);
@@ -786,7 +802,10 @@ static int game_main(void)
      * XBOXRECOMP_WIN_SDL_GL); MC3_GPU=0 keeps the executor's CPU renderer
      * (slow, but a useful reference). */
     if (!env_is("MC3_GPU", "0")) {
-#if defined(MC3_VULKAN)
+#if defined(MC3_DEKO3D)
+        extern void nv2a_dk_install(void);
+        nv2a_dk_install();
+#elif defined(MC3_VULKAN)
         extern void nv2a_vk_install(void);
         nv2a_vk_install();
 #else
