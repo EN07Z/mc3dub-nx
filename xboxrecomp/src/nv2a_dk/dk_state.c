@@ -145,7 +145,7 @@ void dk_state_from_regs(const uint32_t *r,
     uint32_t blend_en   = r[0x304 / 4];
     uint32_t blend_src  = r[0x344 / 4];
     uint32_t blend_dst  = r[0x348 / 4];
-    uint32_t blend_eq   = r[0x340 / 4];
+    uint32_t blend_eq   = r[0x350 / 4]; /* NV097_SET_BLEND_EQUATION (0x340 is alpha ref!) */
     uint32_t blend_col  = r[0x34C / 4];
     uint32_t depth_en   = r[0x30C / 4];
     uint32_t depth_func = r[0x354 / 4];
@@ -165,18 +165,19 @@ void dk_state_from_regs(const uint32_t *r,
 
     dkRasterizerStateDefaults(rast);
     rast->depthClampEnable = 1; /* NV2A clamps depth instead of clipping */
-    rast->cullMode = cull_en ? dk_conv_cull_face(cull_face) : DkFace_None;
-    rast->frontFace = dk_conv_front_face(front_face);
+    rast->cullMode = cull_en ? dk_conv_cull_face(cull_face ? cull_face : 0x0405u) : DkFace_None;
+    /* Top-first rows (OriginUpperLeft) mirror triangle winding, matching nv2a_gl.c. */
+    rast->frontFace = (front_face == 0x0901u) ? DkFrontFace_CW : DkFrontFace_CCW;
 
     dkDepthStencilStateDefaults(ds);
     ds->depthTestEnable = depth_en ? 1 : 0;
     ds->depthWriteEnable = depth_wr ? 1 : 0;
-    ds->depthCompareOp = dk_conv_compare(depth_func);
+    ds->depthCompareOp = dk_conv_compare(depth_func ? depth_func : 0x203u);
     ds->stencilTestEnable = sten_en ? 1 : 0;
-    ds->stencilFrontCompareOp = dk_conv_compare(sten_func);
-    ds->stencilFrontFailOp = dk_conv_stencil_op(sten_op_f);
-    ds->stencilFrontDepthFailOp = dk_conv_stencil_op(sten_op_z);
-    ds->stencilFrontPassOp = dk_conv_stencil_op(sten_op_p);
+    ds->stencilFrontCompareOp = dk_conv_compare(sten_func ? sten_func : 0x207u);
+    ds->stencilFrontFailOp = dk_conv_stencil_op(sten_op_f ? sten_op_f : 0x1E00u);
+    ds->stencilFrontDepthFailOp = dk_conv_stencil_op(sten_op_z ? sten_op_z : 0x1E00u);
+    ds->stencilFrontPassOp = dk_conv_stencil_op(sten_op_p ? sten_op_p : 0x1E00u);
     ds->stencilBackCompareOp = ds->stencilFrontCompareOp;
     ds->stencilBackFailOp = ds->stencilFrontFailOp;
     ds->stencilBackDepthFailOp = ds->stencilFrontDepthFailOp;

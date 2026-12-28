@@ -50,6 +50,12 @@ typedef struct DkTexEntry {
     uint64_t    hash;
     uint32_t    desc_id;
     uint32_t    last_used;
+    uint32_t    alloc_w, alloc_h;
+    uint32_t    alloc_fmt;   /* DkImageFormat */
+    uint32_t    alloc_cube;
+    uint32_t    alloc_bytes;
+    uint32_t    img_off;
+    uint8_t     has_img;
     DkImage     img;
     DkImageView view;
 } DkTexEntry;

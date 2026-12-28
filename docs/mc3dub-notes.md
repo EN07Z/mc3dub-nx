@@ -92,11 +92,15 @@ Studied three original Xbox → Nintendo Switch Deko3D ports:
 
 All release builds go under `C:\Users\Aykhan\Documents\recomps\mc3dub\build\<release-folder>\`:
 - `build\r1-deko3d\` — initial native Deko3D NRO + 15-module `mc3dub.dkpk`
-- `build\r2-deko3d-hardened\` — hardened Deko3D build with the fixes above
+- `build\r2-deko3d-hardened\` — hardened Deko3D build with reference-port fixes
+- `build\r3-deko3d-fix\` — fixes black screen on Ryujinx (`NV097` offsets, `u_alpha_ref`, 37.5 MiB/s `img_pool` leak, `DkCopyBuf::rowLength` bytes bug, `fmt=0x1E` movie alpha, CAS sharpen formula, Y-orientation) + real-Switch crash guards (`debug\mcdub3remix-nx-eur.elf` included)
 
 ## Known Open Items / Console Checks
 
-- Run 2 in Ryujinx reached `rockstar.bik`, `sdlogo.bik`, and `mc3intro.bik` with **0 missing shaders** (`15/15` DKSH modules, 31,488 B) and **0 `[DK-DBG]` errors**.
+- `r3-deko3d-fix` verified visually in Ryujinx (`r3_cap8`): `rockstar.bik`, `sdlogo.bik`, and `mc3intro.bik` render right-side up, sharp, and in full color with **0 missing shaders** (`15/15` DKSH modules, 32.5 KiB), **0 `[DK-DBG]` errors**, and **0 image-pool OOMs**.
+- Minor cosmetic item: faint 1-pixel white dots on a few dark high-contrast edges of `mc3intro.bik` (`fs_movie_yuv` / `fs_present_fxaa`, not present on `rockstar.bik` or `sdlogo.bik`).
+- Test `r3-deko3d-fix` on real Switch hardware (title takeover mode); if a crash occurs, provide `mcdub3remix_log.txt` for `addr2line` against `build\r3-deko3d-fix\debug\mcdub3remix-nx-eur.elf`.
+- Note on `uam` 1.1.0 & `DkCopyBuf`: `DkCopyBuf::rowLength` is in **bytes** (`0` = tightly packed), not texels.
 - Extended playthrough needed to capture all menu/garage/race/rain/headlight `ProgRec`s into `mc3dub.dkpk`.
 - Console hardware FPS & GPU time via `MC3_PERF` (emulator numbers are never used to compare speed).
 - Verify headlight beams (`color_to_depth` + `signed_blend` two-pass) and motion blur (`zconv`) against GL reference frames in RenderDoc.

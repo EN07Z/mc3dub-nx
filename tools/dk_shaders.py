@@ -122,7 +122,7 @@ vec4 cr(float t) {
                 -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 void main() {
-    vec2 uv = vUV;
+    vec2 uv = vec2(vUV.x, 1.0 - vUV.y);
     vec2 p = uv * u_sz.zw - 0.5, f = fract(p);
     ivec2 b = ivec2(floor(p)) - 1, mx = ivec2(u_sz.zw) - 1;
     vec4 wx = cr(f.x), wy = cr(f.y);
@@ -257,7 +257,7 @@ void main() {
             bool nearN = distN < distP;
             float dist = min(distN, distP), span = distN + distP;
             bool good = ((nearN ? en : ep) < 0.0) != (m - mid < 0.0);
-            float off = good ? 0.5 - dist / span : 0.0;
+            float off = (good && span > 1e-6) ? (0.5 - dist / span) : 0.0;
             float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0;
             float sp = clamp(abs(avg - m) / range, 0.0, 1.0);
             sp = (-2.0 * sp + 3.0) * sp * sp;

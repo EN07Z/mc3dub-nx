@@ -309,10 +309,11 @@ int dk_tex_upload_rgba(DkCmdBuf cb, DkUploadRing *up, const DkImageView *dst,
 {
     uint32_t total = row_bytes * h;
     DkGpuAddr gpu = 0;
-    void *mem = dk_upload_alloc(up, total, 16, &gpu);
-    DkCopyBuf src = { gpu, w, h };
+    void *mem = dk_upload_alloc(up, total, 128, &gpu);
+    /* deko3d DkCopyBuf::rowLength is in BYTES (0 = tightly packed). */
+    DkCopyBuf src = { gpu, (row_bytes == w * 4u) ? 0u : row_bytes, 0u };
     DkImageRect rect = { 0, 0, 0, w, h, 1 };
-    if (!mem)
+    if (!mem || !pixels || !w || !h)
         return 0;
     memcpy(mem, pixels, total);
     dkCmdBufCopyBufferToImage(cb, &src, dst, &rect, 0);
@@ -325,11 +326,14 @@ int dk_tex_upload_r8(DkCmdBuf cb, DkUploadRing *up, const DkImageView *dst,
     uint32_t row = (w + 31u) & ~31u;
     uint32_t total = row * h;
     DkGpuAddr gpu = 0;
-    uint8_t *mem = (uint8_t *)dk_upload_alloc(up, total, 32, &gpu);
-    DkCopyBuf src = { gpu, row, h };
+    uint8_t *mem = (uint8_t *)dk_upload_alloc(up, total, 128, &gpu);
+    /* deko3d DkCopyBuf::rowLength is in BYTES (0 = tightly packed). */
+    DkCopyBuf src = { gpu, (row == w) ? 0u : row, 0u };
     DkImageRect rect = { 0, 0, 0, w, h, 1 };
     uint32_t y;
-    if (!mem)
+    if (!mem || !pixels || !w || !h)
+        return 0;
+    if (stride == 0 || (int32_t)stride < 0)
         return 0;
     for (y = 0; y < h; y++)
         memcpy(mem + y * row, (const uint8_t *)pixels + y * stride, w);
@@ -393,6 +397,23 @@ static uint32_t nv_tex_dim(uint32_t fmt_reg, int shift, int rect_dim)
     return 1u << ((fmt_reg >> shift) & 0xFu);
 }
 
+static int dk_tex_size_from_format(uint32_t color)
+{
+    if (color >= 0x0C && color <= 0x0F)
+        return 1;
+    switch (color) {
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:
+    case 0x16: case 0x17: case 0x18: case 0x1B: case 0x1C: case 0x1D:
+    case 0x1E: case 0x1F: case 0x20: case 0x24: case 0x25: case 0x26:
+    case 0x2E: case 0x2F: case 0x30: case 0x31: case 0x34: case 0x35:
+    case 0x36: case 0x37: case 0x40: case 0x41: case 0x43: case 0x44:
+    case 0x45: case 0x46:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
 DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
                               const uint32_t *r, int st,
                               uint32_t tex_va, uint32_t pal_va,
@@ -403,11 +424,13 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
     uint32_t base = (0x1B00u + (uint32_t)st * 0x40u) / 4u;
     uint32_t fmt_reg = r[base + 1]; /* SET_TEXTURE_FORMAT */
     uint32_t addr_reg = r[base + 2]; /* SET_TEXTURE_ADDRESS */
+    uint32_t ctrl0 = r[base + 3];    /* SET_TEXTURE_CONTROL0 */
+    uint32_t pitch_reg = r[base + 4]; /* SET_TEXTURE_CONTROL1 */
     uint32_t filter_reg = r[base + 5]; /* SET_TEXTURE_FILTER */
     uint32_t rect_reg = r[base + 7]; /* SET_TEXTURE_IMAGE_RECT */
-    uint32_t fmt = (fmt_reg >> 8) & 0x7Fu;
+    uint32_t fmt = (fmt_reg >> 8) & 0xFFu;
     uint32_t is_cube = (fmt_reg >> 2) & 1u;
-    uint32_t is_lin = (fmt == 0x10 || fmt == 0x11 || fmt == 0x12 || fmt == 0x1E || fmt == 0x1F || fmt == 0x2E || fmt == 0x2F || fmt == 0x3F || fmt == 0x40);
+    uint32_t is_lin = !dk_tex_size_from_format(fmt);
     uint32_t w, h, levels;
     uint64_t hash;
     uint32_t i;
@@ -420,10 +443,11 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
     out_scale[0] = 1.0f;
     out_scale[1] = 1.0f;
 
-    if (!tex_va || !g_xbox_mem_offset)
+    /* Match nv2a_gl.c bind_stage: skip disabled texture stages cleanly. */
+    if (!(ctrl0 & 0x40000000u) || !r[base] || !tex_va || !g_xbox_mem_offset)
         return dkMakeTextureHandle(tc->white_desc, tc->default_samp);
 
-    if (is_lin && rect_reg) {
+    if (is_lin) {
         w = rect_reg >> 16;
         h = rect_reg & 0xFFFFu;
     } else {
@@ -452,25 +476,40 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
 
     hash = hash_guest_tex(tex_va, w, h, fmt);
 
+    /* First check for exact cache hit (unchanged contents). */
     for (i = 0; i < tc->entry_count; i++) {
         DkTexEntry *e = &tc->entries[i];
-        if (e->va == tex_va && e->w == w && e->h == h && e->fmt == fmt &&
+        if (e->has_img && e->va == tex_va && e->w == w && e->h == h && e->fmt == fmt &&
             e->is_cube == is_cube && e->hash == hash) {
             e->last_used = frame_id;
             return dkMakeTextureHandle(e->desc_id, samp_id);
         }
     }
 
-    /* Allocate cache entry (simple ring eviction if full). */
-    if (tc->entry_count < DK_TEX_SLOTS) {
-        slot = &tc->entries[tc->entry_count++];
-        slot->desc_id = dk_tex_alloc_desc(tc);
-    } else {
-        uint32_t oldest = 0;
-        for (i = 1; i < DK_TEX_SLOTS; i++)
-            if (tc->entries[i].last_used < tc->entries[oldest].last_used)
-                oldest = i;
-        slot = &tc->entries[oldest];
+    /* Next reuse an existing entry at the same (va, w, h, fmt, is_cube) so
+     * streaming/animated textures (Bink movies, CPU-updated HUD/fonts) NEVER
+     * leak GPU image pool memory. */
+    for (i = 0; i < tc->entry_count; i++) {
+        DkTexEntry *e = &tc->entries[i];
+        if (e->has_img && e->va == tex_va && e->w == w && e->h == h && e->fmt == fmt &&
+            e->is_cube == is_cube) {
+            slot = e;
+            break;
+        }
+    }
+
+    /* Allocate a new cache entry (or evict the oldest unused entry). */
+    if (!slot) {
+        if (tc->entry_count < DK_TEX_SLOTS) {
+            slot = &tc->entries[tc->entry_count++];
+            slot->desc_id = dk_tex_alloc_desc(tc);
+        } else {
+            uint32_t oldest = 0;
+            for (i = 1; i < DK_TEX_SLOTS; i++)
+                if (tc->entries[i].last_used < tc->entries[oldest].last_used)
+                    oldest = i;
+            slot = &tc->entries[oldest];
+        }
     }
 
     {
@@ -478,33 +517,58 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
         uint32_t blk_bytes = 0;
         int dxt_ok = !is_cube && nv_is_dxt(fmt, &dk_fmt, &blk_bytes) &&
                      (w >= 4 && h >= 4 && (w % 4) == 0 && (h % 4) == 0);
-        DkImageLayoutMaker lm;
-        DkImageLayout layout;
-        uint32_t off;
+        DkImageFormat want_fmt = dxt_ok ? dk_fmt : DkImageFormat_BGRA8_Unorm;
+        int can_reuse = slot->has_img &&
+                        slot->alloc_w == w && slot->alloc_h == h &&
+                        slot->alloc_fmt == (uint32_t)want_fmt &&
+                        slot->alloc_cube == is_cube;
 
-        dkImageLayoutMakerDefaults(&lm, tc->dev);
-        lm.type = is_cube ? DkImageType_Cubemap : DkImageType_2D;
-        lm.format = dxt_ok ? dk_fmt : DkImageFormat_BGRA8_Unorm;
-        lm.dimensions[0] = w;
-        lm.dimensions[1] = h;
-        lm.mipLevels = 1; /* single mip upload path for now; mipgen can follow */
-        dk_fix_tile_size(&lm, dxt_ok ? ((h + 3u) / 4u) : h);
-        dkImageLayoutInitialize(&layout, &lm);
-        off = dk_img_pool_alloc(tc->img_pool, (uint32_t)dkImageLayoutGetSize(&layout),
-                                dkImageLayoutGetAlignment(&layout));
-        if (off == UINT32_MAX) {
-            return dkMakeTextureHandle(tc->white_desc, samp_id);
+        if (!can_reuse) {
+            DkImageLayoutMaker lm;
+            DkImageLayout layout;
+            uint32_t off;
+            uint32_t need_sz, need_al;
+
+            dkImageLayoutMakerDefaults(&lm, tc->dev);
+            lm.type = is_cube ? DkImageType_Cubemap : DkImageType_2D;
+            lm.format = want_fmt;
+            lm.dimensions[0] = w;
+            lm.dimensions[1] = h;
+            lm.mipLevels = 1; /* single mip upload path for now; mipgen can follow */
+            dk_fix_tile_size(&lm, dxt_ok ? ((h + 3u) / 4u) : h);
+            dkImageLayoutInitialize(&layout, &lm);
+            need_sz = (uint32_t)dkImageLayoutGetSize(&layout);
+            need_al = dkImageLayoutGetAlignment(&layout);
+            off = dk_img_pool_alloc(tc->img_pool, need_sz, need_al);
+            if (off == UINT32_MAX) {
+                static int oom_logged;
+                if (oom_logged++ < 5)
+                    fprintf(stderr, "  [DK] image pool full (%u/%u KiB) for tex 0x%08X %ux%u fmt=0x%02X\n",
+                            tc->img_pool->off >> 10, tc->img_pool->size >> 10, tex_va, w, h, fmt);
+                return dkMakeTextureHandle(tc->white_desc, samp_id);
+            }
+            dkImageInitialize(&slot->img, &layout, tc->img_pool->mem, off);
+            dkImageViewDefaults(&slot->view, &slot->img);
+            dk_tex_write_img_desc(tc, slot->desc_id, &slot->view);
+            slot->alloc_w = w;
+            slot->alloc_h = h;
+            slot->alloc_fmt = (uint32_t)want_fmt;
+            slot->alloc_cube = is_cube;
+            slot->alloc_bytes = need_sz;
+            slot->img_off = off;
+            slot->has_img = 1;
+        } else {
+            /* Overwriting an image that an earlier draw may still sample. */
+            dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
         }
-        dkImageInitialize(&slot->img, &layout, tc->img_pool->mem, off);
-        dkImageViewDefaults(&slot->view, &slot->img);
-        dk_tex_write_img_desc(tc, slot->desc_id, &slot->view);
 
         if (dxt_ok) {
             uint32_t bytes = (w / 4u) * (h / 4u) * blk_bytes;
             DkGpuAddr gpu = 0;
-            void *dst = dk_upload_alloc(up, bytes, 16, &gpu);
+            void *dst = dk_upload_alloc(up, bytes, 128, &gpu);
             if (dst) {
-                DkCopyBuf src = { gpu, w, h };
+                /* deko3d DkCopyBuf: 0, 0 = tightly packed BC1/BC2/BC3 blocks. */
+                DkCopyBuf src = { gpu, 0u, 0u };
                 DkImageRect rect = { 0, 0, 0, w, h, 1 };
                 memcpy(dst, (const uint8_t *)((uintptr_t)g_xbox_mem_offset + tex_va), bytes);
                 dkCmdBufCopyBufferToImage(cb, &src, &slot->view, &rect, 0);
@@ -517,7 +581,7 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
                 nt.offset = tex_va;
                 nt.width = w;
                 nt.height = h;
-                nt.pitch = r[base + 3] >> 16;
+                nt.pitch = pitch_reg >> 16;
                 nt.color = fmt;
                 nt.addr_u = addr_reg & 0xFu;
                 nt.addr_v = (addr_reg >> 8) & 0xFu;
