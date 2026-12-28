@@ -76,9 +76,11 @@ static void calc_phys(const DkSurfCache *sc, uint32_t w, uint32_t h, uint32_t aa
                       uint32_t *pw, uint32_t *ph)
 {
     double kx = sc->scale, ky = sc->scale;
-    if (sc->small_scale > 0.0f && w < 512u && sc->small_scale < sc->scale)
+    /* Keep offscreen effect/shadow/reflection buffers (<= 512px wide, including
+     * 512x512 reflection RTs) at small_scale (1x) instead of scaling them 3-6.75x. */
+    if (sc->small_scale > 0.0f && w <= 512u && sc->small_scale < sc->scale)
         kx = ky = sc->small_scale;
-    if (sc->square && aa_sx <= 1u && w >= 512u && h >= 400u && h <= 576u)
+    if (sc->square && aa_sx <= 1u && w >= 640u && h >= 400u && h <= 576u)
         kx *= (w > 640u) ? (32.0 / 27.0) : (4.0 / 3.0);
     if ((double)w * kx > 4096.0) kx = 4096.0 / (double)w;
     if ((double)h * ky > 4096.0) ky = 4096.0 / (double)h;

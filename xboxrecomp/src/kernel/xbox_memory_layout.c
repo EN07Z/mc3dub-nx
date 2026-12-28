@@ -1218,6 +1218,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
     int prepared = 0;
+#ifdef __SWITCH__
+    {
+        extern void xbox_nx_pin_core(int core);
+        xbox_nx_pin_core(1);
+    }
+#endif
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         if (!prepared) {
             /* The back end's slow set-up before the title draws (prepare). */

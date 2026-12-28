@@ -32,6 +32,8 @@ if(MSVC)
         _CRT_SECURE_NO_WARNINGS
         _USE_MATH_DEFINES
     )
+else()
+    target_compile_options(xbox_apu PRIVATE -O3)
 endif()
 
 if(WIN32 AND NOT XBOXRECOMP_SDL_HOST)

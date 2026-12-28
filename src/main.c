@@ -866,14 +866,15 @@ static int game_main(void)
 #ifdef __SWITCH__
 #include <pthread.h>
 
+void xbox_nx_pin_core(int core);
 void xbox_nx_spread_thread(void);
 void xbox_nx_track_thread(void *entry);
 
 /* Horizon's main-thread stack is small for recompiled code: boot the title on
- * a thread with a desktop-sized stack, spread off core 0. */
+ * a thread with a desktop-sized stack, pinned to dedicated Core 0. */
 static void *game_thread(void *arg)
 {
-    xbox_nx_spread_thread();
+    xbox_nx_pin_core(0);
     xbox_nx_track_thread(NULL);
     *(int *)arg = game_main();
     return NULL;

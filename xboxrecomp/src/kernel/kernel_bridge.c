@@ -578,8 +578,10 @@ static uint32_t guest_thread_by_tid(DWORD tid)
  * RECOMP_GIL=0 turns it off. Nesting (kernel -> guest callback -> kernel) is
  * per thread: t_gil_depth counts entries, and a kernel call parks the whole
  * count and restores it. */
+#define GIL_CV_SLOTS 16u
 static CRITICAL_SECTION   s_gil_cs;
-static CONDITION_VARIABLE s_gil_cv;
+static CONDITION_VARIABLE s_gil_cv[GIL_CV_SLOTS];
+static CONDITION_VARIABLE s_gil_yield_cv;
 static volatile uint64_t  s_gil_next, s_gil_serving;
 static volatile int       s_gil_on = -1;
 static RECOMP_TLS int     t_gil_depth;
@@ -597,8 +599,11 @@ static int gil_enabled(void)
 {
     if (s_gil_on < 0) {
         const char *e = getenv("RECOMP_GIL");
+        unsigned i;
         InitializeCriticalSection(&s_gil_cs);
-        InitializeConditionVariable(&s_gil_cv);
+        for (i = 0; i < GIL_CV_SLOTS; i++)
+            InitializeConditionVariable(&s_gil_cv[i]);
+        InitializeConditionVariable(&s_gil_yield_cv);
         s_gil_on = !(e && *e == '0');
         if (s_gil_on)
             fprintf(stderr, "  [THREAD] guest code serialised under one lock (RECOMP_GIL)\n");
@@ -642,7 +647,11 @@ static int gil_eager(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_GIL_EAGER");
+#ifdef __SWITCH__
+        on = !(e && *e == '0');
+#else
         on = e && *e == '1';
+#endif
         if (on)
             fprintf(stderr, "  [THREAD] guest lock handed over by priority (RECOMP_GIL_EAGER)\n");
     }
@@ -726,7 +735,7 @@ static void gil_lock(void)
         g_gil_contended = 1;
     }
     while (me != s_gil_serving)
-        if (!SleepConditionVariableCS(&s_gil_cv, &s_gil_cs, 1))
+        if (!SleepConditionVariableCS(&s_gil_cv[me & (GIL_CV_SLOTS - 1u)], &s_gil_cs, 1))
             g_gil_contended = 1;           /* 1 ms and still waiting */
     if (eager) {
         if (counted)
@@ -794,8 +803,16 @@ static void gil_unlock(void)
     s_gil_holder_tid = 0;
     EnterCriticalSection(&s_gil_cs);
     s_gil_serving++;
-    if (s_gil_next != s_gil_serving)
-        WakeAllConditionVariable(&s_gil_cv);
+    if (s_gil_next != s_gil_serving) {
+        uint64_t q = s_gil_next - s_gil_serving;
+        CONDITION_VARIABLE *cv = &s_gil_cv[s_gil_serving & (GIL_CV_SLOTS - 1u)];
+        if (q > GIL_CV_SLOTS)
+            WakeAllConditionVariable(cv);
+        else
+            WakeConditionVariable(cv);
+    } else {
+        WakeAllConditionVariable(&s_gil_yield_cv);
+    }
     LeaveCriticalSection(&s_gil_cs);
 }
 
@@ -864,7 +881,7 @@ static void gil_yield_wait(void)
         DWORD el = GetTickCount() - t0;
         if (el >= (DWORD)q)
             break;
-        SleepConditionVariableCS(&s_gil_cv, &s_gil_cs, (DWORD)q - el);
+        SleepConditionVariableCS(&s_gil_yield_cv, &s_gil_cs, (DWORD)q - el);
     }
     LeaveCriticalSection(&s_gil_cs);
 }
@@ -966,6 +983,14 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     guest_thread_self();
     xbox_nx_retag_thread((void *)fn);
     xbox_guest_pin(0);
+#ifdef __SWITCH__
+    {
+        extern void xbox_nx_pin_mask(int ideal_core, uint32_t core_mask, int prio);
+        /* Allow guest workers on Core 2 or Core 0 (never Core 1 = nv2a_ack_thread)
+         * so a GIL-holding worker is never starved by APU on Core 2 while game:0 waits. */
+        xbox_nx_pin_mask(2, 0x5u, 0);
+    }
+#endif
 
     bridge_run_thread_inline(fn, ctx1, ctx2);
 
@@ -2269,35 +2294,64 @@ static void bridge_KeWaitForSingleObject(void)
 
     if (kdisp_is_guest(object)) {
         HANDLE none = NULL;
+        int d = bridge_block_begin();
         (void)wait_reason; (void)wait_mode; (void)alertable;
         g_eax = (uint32_t)kdisp_wait(1, &object, &none, 0,
                                      kdisp_timeout_ms(timeout_ptr));
+        bridge_block_end(d);
         return;
     }
     h = ke_shadow_lookup(object);
     if (!h)
         h = bridge_resolve_handle(object);
 
-    g_eax = (uint32_t)xbox_KeWaitForSingleObject(
-        h, wait_reason, wait_mode,
-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+    if (t_kernel_gil_kept) {
+        LARGE_INTEGER zero;
+        NTSTATUS st;
+        zero.QuadPart = 0;
+        st = xbox_KeWaitForSingleObject(h, wait_reason, wait_mode,
+                                        (BOOLEAN)alertable, &zero);
+        if (st != STATUS_TIMEOUT
+                || (timeout_ptr && BRIDGE_MEM32(timeout_ptr) == 0
+                    && BRIDGE_MEM32(timeout_ptr + 4) == 0)) {
+            g_eax = (uint32_t)st;
+            return;
+        }
+    }
+    {
+        int d = bridge_block_begin();
+        g_eax = (uint32_t)xbox_KeWaitForSingleObject(
+            h, wait_reason, wait_mode,
+            (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+        bridge_block_end(d);
+    }
 }
 
 /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
-/*
- * The synchronous sibling of ...Ex. Halo's synchronous ReadFile issues the read
- * and then waits on its completion event through this; unbridged it fell to the
- * "return 0" default (STATUS_SUCCESS = "already signalled"), so the read handshake
- * completed before the data arrived and the UI-map precache never made progress.
- */
 static void bridge_NtWaitForSingleObject(void)
 {
     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
     uint32_t alertable   = STACK_ARG(1);
     uint32_t timeout_ptr = STACK_ARG(2);
 
-    g_eax = (uint32_t)xbox_NtWaitForSingleObject(
-        handle, (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+    if (t_kernel_gil_kept) {
+        LARGE_INTEGER zero;
+        NTSTATUS st;
+        zero.QuadPart = 0;
+        st = xbox_NtWaitForSingleObject(handle, (BOOLEAN)alertable, &zero);
+        if (st != STATUS_TIMEOUT
+                || (timeout_ptr && BRIDGE_MEM32(timeout_ptr) == 0
+                    && BRIDGE_MEM32(timeout_ptr + 4) == 0)) {
+            g_eax = (uint32_t)st;
+            return;
+        }
+    }
+    {
+        int d = bridge_block_begin();
+        g_eax = (uint32_t)xbox_NtWaitForSingleObject(
+            handle, (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+        bridge_block_end(d);
+    }
 }
 
 /* ── NtClearEvent (ordinal 186) ──────────────────────────── */
@@ -2389,7 +2443,7 @@ static void bridge_NtWaitForSingleObjectEx_wait(void)
         fflush(stderr);
     }
 
-    if (t_gil_main) {
+    if (t_gil_main && gil_perf_on()) {
         /* Which of the main thread's waits cost it time: keyed by the guest
          * code up the ebp chain (the XAPI wrapper, then its caller). */
         uint32_t r1 = g_ebp ? BRIDGE_MEM32(g_ebp + 4) : 0;
@@ -3458,6 +3512,14 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 
     (void)unused;
     xbox_guest_pin(1);             /* DPCs and vblank: interrupt-like, guest core */
+#ifdef __SWITCH__
+    {
+        extern void xbox_nx_pin_mask(int ideal_core, uint32_t core_mask, int prio);
+        /* Run ISR/DPC timer thread at priority 0x2B (above APU's 0x2C) on Core 2/0
+         * to prevent APU from preempting it while it holds the guest lock (priority inversion). */
+        xbox_nx_pin_mask(2, 0x5u, 0x2B);
+    }
+#endif
     if (slot < 0) {
         fprintf(stderr, "  [KERNEL] timer thread has no worker stack; "
                         "timer DPCs will not run\n");
@@ -10358,8 +10420,16 @@ static int kernel_call_tries_first(int slot)
         if (!on) return 0;
     }
     ord = g_slot_ordinals[slot];
-    return ord == 234 || ord == 277          /* NtWaitForSingleObjectEx, RtlEnterCriticalSection */
-        || ord == 221 || ord == 294;         /* NtReleaseMutant, RtlLeaveCriticalSection */
+    return ord == 234 || ord == 233 || ord == 159 /* NtWaitForSingleObject[Ex], KeWaitForSingleObject */
+        || ord == 277 || ord == 294 || ord == 306 /* RtlEnter/Leave/TryEnterCriticalSection */
+        || ord == 291                             /* RtlInitializeCriticalSection */
+        || ord == 221 || ord == 222               /* NtReleaseMutant, NtReleaseSemaphore */
+        || ord == 131 || ord == 132               /* KeReleaseMutant, KeReleaseSemaphore */
+        || ord == 225 || ord == 145 || ord == 186 /* NtSetEvent, KeSetEvent, NtClearEvent */
+        || ord == 138 || ord == 205               /* KeResetEvent, NtPulseEvent */
+        || ord == 101 || ord == 122 || ord == 104 /* KeEnter/LeaveCriticalRegion, KeGetCurrentThread */
+        || ord == 173                             /* MmGetPhysicalAddress */
+        || (ord >= 51 && ord <= 58);              /* Interlocked* */
 }
 
 /* In a bridge reached with the guest lock kept: about to block, so let

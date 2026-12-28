@@ -154,8 +154,20 @@
 #RECOMP_TIMER_BATCH=1
 
 # Hand the guest lock over by thread priority instead of first come, first
-# served (experimental).
-#RECOMP_GIL_EAGER=0
+# served (default 1 on Switch; set 0 for FIFO).
+#RECOMP_GIL_EAGER=1
+
+# Dedicated 3-core Switch thread pinning (C0=game, C1=nv2a/Deko3D, C2=APU/bg).
+#RECOMP_NX_PIN=1
+
+# Request Nintendo's official stock handheld 3D GPU profile (0x00020004 =
+# 384 MHz GPU instead of eco 307.2 MHz). Set 0 to stay on eco 307.2 MHz.
+#RECOMP_NX_GPU_384=1
+
+# Maximum real-time physics step (seconds) below 30 fps when MC3_REALTIME=1.
+# Kept at 0.042 s so car suspension springs remain numerically stable (no
+# shaking on RACE OVER).
+#MC3_MAX_DT=0.042
 
 # Audio thread above the system priority (0 = leave it at 59).
 #RECOMP_NX_AUDIO_PRIO=1

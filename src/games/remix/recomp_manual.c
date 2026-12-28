@@ -2221,7 +2221,7 @@ void sub_00020880(void)
     sub_00020880_gen();
     if (cap < 0.0f) {
         const char *e = getenv("MC3_MAX_DT");
-        cap = e ? (float)atof(e) : 0.0667f;
+        cap = e ? (float)atof(e) : 0.042f;
         if (cap > 0.1f) cap = 0.1f;            /* the engine's own limit */
     }
     if (cap > 0.0f && MEMF(0x004B2D5Cu) < cap) {
@@ -2254,7 +2254,7 @@ static void realtime_step(float real)
     if (on < 0) {
         const char *e = getenv("MC3_REALTIME"), *c = getenv("MC3_MAX_DT");
         on = e && e[0] == '1';
-        cap = c && atof(c) > 0.0 ? (float)atof(c) : 0.0667f;
+        cap = c && atof(c) > 0.0 ? (float)atof(c) : 0.042f;
         if (cap > 0.1f) cap = 0.1f;
         if (on)
             fprintf(stderr, "[TIME] races advance in real time below 30 fps, steps up to %.4f s"

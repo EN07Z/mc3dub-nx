@@ -188,6 +188,132 @@ layout(location = 0) out vec4 oColor;
 vec3 S(vec2 p) { return texture(u_tex, clamp(p, 0.5 * u_rcp_max.xy, u_rcp_max.zw)).rgb; }
 float L(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 float LA(vec2 p) { return L(S(p)); }
+void main() {
+    int flags = int(u_band_opt.w + 0.5);
+    bool do_fill = (flags & 1) != 0;
+    bool do_flipy = (flags & 8) != 0;
+    vec2 t = vec2(vUV.x, do_flipy ? (1.0 - vUV.y) : vUV.y);
+    bool filled = do_fill && (texture(u_state, vec2(0.5)).r >= 0.5);
+    vec4 R = filled ? u_crop : u_full;
+    vec2 uv = vec2(mix(R.x, R.y, t.x), mix(R.z, R.w, t.y));
+    vec2 r = u_rcp_max.xy;
+    vec3 cM = S(uv);
+    vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
+    vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
+    float m = L(cM), n = L(cn), s = L(cs), e = L(ce), w = L(cw);
+    float lo = min(m, min(min(n, s), min(e, w)));
+    float hi = max(m, max(max(n, s), max(e, w)));
+    float range = hi - lo;
+    if (range < max(0.0312, hi * 0.125)) {
+        float sharp = u_band_opt.z;
+        if (sharp > 0.0) {
+            vec3 mn = min(cM, min(min(cn, cs), min(ce, cw)));
+            vec3 mx = max(cM, max(max(cn, cs), max(ce, cw)));
+            vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+            vec3 wt = -amp * sharp;
+            cM = clamp((cM + wt * (cn + cs + ce + cw)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+        }
+        oColor = vec4(cM, 1.0);
+    } else {
+        float nw = LA(uv + vec2(-r.x, -r.y)), ne = LA(uv + vec2(r.x, -r.y));
+        float sw = LA(uv + vec2(-r.x, r.y)), se = LA(uv + vec2(r.x, r.y));
+        float eh = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
+        float ev = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
+        bool horz = eh >= ev;
+        float a = horz ? n : w, b = horz ? s : e;
+        float ga = a - m, gb = b - m;
+        bool sideA = abs(ga) >= abs(gb);
+        float grad = 0.25 * max(abs(ga), abs(gb));
+        float stp = horz ? r.y : r.x;
+        float side = sideA ? a : b;
+        if (sideA) stp = -stp;
+        float mid = 0.5 * (m + side);
+        vec2 p0 = uv, dir = horz ? vec2(r.x, 0.0) : vec2(0.0, r.y);
+        if (horz) p0.y += 0.5 * stp; else p0.x += 0.5 * stp;
+        vec2 pn = p0 - dir, pp = p0 + dir;
+        float en = LA(pn) - mid, ep = LA(pp) - mid;
+        bool dn = abs(en) >= grad, dp = abs(ep) >= grad;
+        /* FXAA 3.11 Console / Quality-12 (5 steps: cuts Maxwell regs & size ~2.5x). */
+        const float Q[5] = float[5](1.0, 1.5, 2.0, 2.0, 4.0);
+        for (int i = 0; i < 5 && !(dn && dp); i++) {
+            if (!dn) { pn -= dir * Q[i]; en = LA(pn) - mid; dn = abs(en) >= grad; }
+            if (!dp) { pp += dir * Q[i]; ep = LA(pp) - mid; dp = abs(ep) >= grad; }
+        }
+        float distN = horz ? uv.x - pn.x : uv.y - pn.y;
+        float distP = horz ? pp.x - uv.x : pp.y - uv.y;
+        bool nearN = distN < distP;
+        float dist = min(distN, distP), span = distN + distP;
+        bool good = ((nearN ? en : ep) < 0.0) != (m - mid < 0.0);
+        float off = (good && span > 1e-6) ? (0.5 - dist / span) : 0.0;
+        float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0;
+        float sp = clamp(abs(avg - m) / range, 0.0, 1.0);
+        sp = (-2.0 * sp + 3.0) * sp * sp;
+        off = max(off, sp * sp * 0.75);
+        vec2 f = uv;
+        if (horz) f.y += off * stp; else f.x += off * stp;
+        oColor = vec4(S(f), 1.0);
+    }
+}
+""",
+    ),
+    "fixed:fs_present_fast": (
+        "frag",
+        """#version 460
+layout(early_fragment_tests) in;
+layout(location = 0) in vec2 vUV;
+layout(binding = 0) uniform sampler2D u_tex;
+layout(binding = 1) uniform sampler2D u_state;
+layout(std140, binding = 0) uniform FixedU {
+    vec4 u_rcp_max;
+    vec4 u_full;
+    vec4 u_crop;
+    vec4 u_band_opt;
+    vec4 p4; vec4 p5; vec4 p6; vec4 p7;
+    vec4 pad[8];
+};
+layout(location = 0) out vec4 oColor;
+vec3 S(vec2 p) { return texture(u_tex, clamp(p, 0.5 * u_rcp_max.xy, u_rcp_max.zw)).rgb; }
+void main() {
+    int flags = int(u_band_opt.w + 0.5);
+    bool do_fill = (flags & 1) != 0;
+    bool do_flipy = (flags & 8) != 0;
+    vec2 t = vec2(vUV.x, do_flipy ? (1.0 - vUV.y) : vUV.y);
+    bool filled = do_fill && (texture(u_state, vec2(0.5)).r >= 0.5);
+    vec4 R = filled ? u_crop : u_full;
+    vec2 uv = vec2(mix(R.x, R.y, t.x), mix(R.z, R.w, t.y));
+    vec3 cM = S(uv);
+    float sharp = u_band_opt.z;
+    if (sharp > 0.0) {
+        vec2 r = u_rcp_max.xy;
+        vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
+        vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
+        vec3 mn = min(cM, min(min(cn, cs), min(ce, cw)));
+        vec3 mx = max(cM, max(max(cn, cs), max(ce, cw)));
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+        vec3 wt = -amp * sharp;
+        cM = clamp((cM + wt * (cn + cs + ce + cw)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    }
+    oColor = vec4(cM, 1.0);
+}
+""",
+    ),
+    "fixed:fs_present_bars": (
+        "frag",
+        """#version 460
+layout(early_fragment_tests) in;
+layout(location = 0) in vec2 vUV;
+layout(binding = 0) uniform sampler2D u_tex;
+layout(binding = 1) uniform sampler2D u_state;
+layout(std140, binding = 0) uniform FixedU {
+    vec4 u_rcp_max;
+    vec4 u_full;
+    vec4 u_crop;
+    vec4 u_band_opt;
+    vec4 p4; vec4 p5; vec4 p6; vec4 p7;
+    vec4 pad[8];
+};
+layout(location = 0) out vec4 oColor;
+vec3 S(vec2 p) { return texture(u_tex, clamp(p, 0.5 * u_rcp_max.xy, u_rcp_max.zw)).rgb; }
 bool bars() {
     for (int k = 0; k < 8; k++) {
         float v = mix(u_full.z, u_full.w, (float(k) + 0.5) / 8.0);
@@ -200,80 +326,19 @@ bool bars() {
 void main() {
     int flags = int(u_band_opt.w + 0.5);
     bool do_fill = (flags & 1) != 0;
-    bool do_steady = (flags & 2) != 0;
-    bool do_fxaa = (flags & 4) != 0;
     bool do_flipy = (flags & 8) != 0;
     vec2 t = vec2(vUV.x, do_flipy ? (1.0 - vUV.y) : vUV.y);
-    bool filled = do_fill ? (do_steady ? (texture(u_state, vec2(0.5)).r >= 0.5) : bars()) : false;
+    bool filled = do_fill && bars();
     vec4 R = filled ? u_crop : u_full;
     vec2 uv = vec2(mix(R.x, R.y, t.x), mix(R.z, R.w, t.y));
-    vec2 r = u_rcp_max.xy;
-    vec3 cM = S(uv);
-    float sharp = u_band_opt.z;
-    if (!do_fxaa) {
-        oColor = vec4(cM, 1.0);
-    } else {
-        /* Fetch 4 cardinal neighbors ONCE and reuse for both FXAA luminance and CAS sharpen. */
-        vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
-        vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
-        float m = L(cM), n = L(cn), s = L(cs), e = L(ce), w = L(cw);
-        float lo = min(m, min(min(n, s), min(e, w)));
-        float hi = max(m, max(max(n, s), max(e, w)));
-        float range = hi - lo;
-        if (range < max(0.0312, hi * 0.125)) {
-            if (sharp > 0.0) {
-                vec3 mn = min(cM, min(min(cn, cs), min(ce, cw)));
-                vec3 mx = max(cM, max(max(cn, cs), max(ce, cw)));
-                vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-                vec3 wt = -amp * sharp;
-                cM = clamp((cM + wt * (cn + cs + ce + cw)) / (1.0 + 4.0 * wt), 0.0, 1.0);
-            }
-            oColor = vec4(cM, 1.0);
-        } else {
-            float nw = LA(uv + vec2(-r.x, -r.y)), ne = LA(uv + vec2(r.x, -r.y));
-            float sw = LA(uv + vec2(-r.x, r.y)), se = LA(uv + vec2(r.x, r.y));
-            float eh = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
-            float ev = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
-            bool horz = eh >= ev;
-            float a = horz ? n : w, b = horz ? s : e;
-            float ga = a - m, gb = b - m;
-            bool sideA = abs(ga) >= abs(gb);
-            float grad = 0.25 * max(abs(ga), abs(gb));
-            float stp = horz ? r.y : r.x;
-            float side = sideA ? a : b;
-            if (sideA) stp = -stp;
-            float mid = 0.5 * (m + side);
-            vec2 p0 = uv, dir = horz ? vec2(r.x, 0.0) : vec2(0.0, r.y);
-            if (horz) p0.y += 0.5 * stp; else p0.x += 0.5 * stp;
-            vec2 pn = p0 - dir, pp = p0 + dir;
-            float en = LA(pn) - mid, ep = LA(pp) - mid;
-            bool dn = abs(en) >= grad, dp = abs(ep) >= grad;
-            const float Q[11] = float[11](1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
-            for (int i = 0; i < 11 && !(dn && dp); i++) {
-                if (!dn) { pn -= dir * Q[i]; en = LA(pn) - mid; dn = abs(en) >= grad; }
-                if (!dp) { pp += dir * Q[i]; ep = LA(pp) - mid; dp = abs(ep) >= grad; }
-            }
-            float distN = horz ? uv.x - pn.x : uv.y - pn.y;
-            float distP = horz ? pp.x - uv.x : pp.y - uv.y;
-            bool nearN = distN < distP;
-            float dist = min(distN, distP), span = distN + distP;
-            bool good = ((nearN ? en : ep) < 0.0) != (m - mid < 0.0);
-            float off = (good && span > 1e-6) ? (0.5 - dist / span) : 0.0;
-            float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0;
-            float sp = clamp(abs(avg - m) / range, 0.0, 1.0);
-            sp = (-2.0 * sp + 3.0) * sp * sp;
-            off = max(off, sp * sp * 0.75);
-            vec2 f = uv;
-            if (horz) f.y += off * stp; else f.x += off * stp;
-            oColor = vec4(S(f), 1.0);
-        }
-    }
+    oColor = vec4(S(uv), 1.0);
 }
 """,
     ),
     "fixed:fs_fill_steady": (
         "frag",
         """#version 460
+layout(early_fragment_tests) in;
 layout(location = 0) in vec2 vUV;
 layout(binding = 0) uniform sampler2D u_tex;
 layout(binding = 1) uniform sampler2D u_state;
@@ -286,17 +351,14 @@ layout(std140, binding = 0) uniform FixedU {
 layout(location = 0) out vec4 oColor;
 bool bars() {
     int lit = 0;
-    for (int k = 0; k < 12; k++) {
-        float v = mix(u_full.z, u_full.w, (float(k) + 0.5) / 12.0);
-        for (int c = -1; c <= 1; c++) {
-            float du = float(c) * 0.3 * u_band.z;
-            vec3 a = texture(u_tex, vec2(u_band.x + du, v)).rgb;
-            vec3 b = texture(u_tex, vec2(u_band.y + du, v)).rgb;
-            if (max(a.r, max(a.g, a.b)) > 0.008) lit++;
-            if (max(b.r, max(b.g, b.b)) > 0.008) lit++;
-        }
+    for (int k = 0; k < 8; k++) {
+        float v = mix(u_full.z, u_full.w, (float(k) + 0.5) / 8.0);
+        vec3 a = texture(u_tex, vec2(u_band.x, v)).rgb;
+        vec3 b = texture(u_tex, vec2(u_band.y, v)).rgb;
+        if (max(a.r, max(a.g, a.b)) > 0.008) lit++;
+        if (max(b.r, max(b.g, b.b)) > 0.008) lit++;
     }
-    return lit <= 24;
+    return lit <= 5;
 }
 void main() {
     float s = texture(u_state, vec2(0.5)).r + (bars() ? 0.125 : -0.125);

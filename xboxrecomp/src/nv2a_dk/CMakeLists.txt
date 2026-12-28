@@ -30,4 +30,4 @@ else()
     message(FATAL_ERROR "xbox_nv2a_dk targets Nintendo Switch (Deko3D) only.")
 endif()
 
-target_compile_options(xbox_nv2a_dk PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
+target_compile_options(xbox_nv2a_dk PRIVATE -Wall -Wextra -Wno-unused-parameter -O3)

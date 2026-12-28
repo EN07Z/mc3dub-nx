@@ -66,11 +66,27 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
  * Filter helpers
  * ============================================================ */
 
-/* Linear resampler state per voice (see voice_resample). */
+/* Linear resampler + pitch/LPF cache state per voice. */
 static struct {
     float pos; float a[2], b[2]; int primed;
     float buf[32][2]; int head, count;     /* fetched, not yet consumed */
+    float last_pitch_arg; float last_rate; int pitch_valid;
+    int16_t last_fc[2]; uint16_t last_q[2]; int svf_valid[2];
 } s_rs[MCPX_HW_MAX_VOICES];
+
+/* Exact 4096-entry attenuation LUT (eliminates ~300k powf/sec). */
+static float s_att_lut[4096];
+static int   s_att_lut_ready = 0;
+
+static void att_lut_init(void)
+{
+    int i;
+    if (s_att_lut_ready) return;
+    for (i = 0; i < 4095; i++)
+        s_att_lut[i] = powf(10.0f, i / (64.0f * -20.0f));
+    s_att_lut[4095] = 0.0f;
+    s_att_lut_ready = 1;
+}
 
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
@@ -100,10 +116,10 @@ static float clampf(float v, float mn, float mx)
     return v;
 }
 
-static float attenuate(uint16_t vol)
+static inline float attenuate(uint16_t vol)
 {
     vol &= 0xFFF;
-    return (vol == 0xFFF) ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
+    return s_att_lut[vol];
 }
 
 /* ============================================================
@@ -1191,7 +1207,16 @@ static void voice_process(MCPXAPUState *d,
                                          NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
     int8_t ps = (int8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
                                         NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
-    float rate = 1.0f / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
+    float pitch_arg = (float)p + (float)(ps * 32) * ef_value;
+    float rate;
+    if (s_rs[v].pitch_valid && s_rs[v].last_pitch_arg == pitch_arg) {
+        rate = s_rs[v].last_rate;
+    } else {
+        rate = exp2f(-pitch_arg * (1.0f / 4096.0f));
+        s_rs[v].last_pitch_arg = pitch_arg;
+        s_rs[v].last_rate = rate;
+        s_rs[v].pitch_valid = 1;
+    }
     dbg->rate = rate;
 
     /* Step amplitude envelope */
@@ -1244,12 +1269,16 @@ static void voice_process(MCPXAPUState *d,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     if (!active) return;
 
-    {   /* RECOMP_APU_TRACE: what the unpaused voices hold */
-        extern void apu_vp_trace_voice(MCPXAPUState *d, uint16_t v, float peak, float ea);
-        float pk = 0.0f;
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-            pk = fmaxf(pk, fmaxf(fabsf(samples[i][0]), fabsf(samples[i][1])));
-        apu_vp_trace_voice(d, v, pk, ea_value);
+    {   /* RECOMP_APU_TRACE: skip per-sample peak scan unless trace is enabled. */
+        static int tr_check = -1;
+        if (tr_check < 0) tr_check = getenv("RECOMP_APU_TRACE") != NULL;
+        if (tr_check) {
+            extern void apu_vp_trace_voice(MCPXAPUState *d, uint16_t v, float peak, float ea);
+            float pk = 0.0f;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                pk = fmaxf(pk, fmaxf(fabsf(samples[i][0]), fabsf(samples[i][1])));
+            apu_vp_trace_voice(d, v, pk, ea_value);
+        }
     }
 
     /* Get volume bins */
@@ -1305,21 +1334,33 @@ static void voice_process(MCPXAPUState *d,
         lpf = stereo ? (fmode == 1) : (fmode & 1) != 0;
     }
     if (lpf) {
-        for (int ch = 0; ch < 2; ch++) {
+        int lpf_ch = stereo ? 2 : 1;
+        for (int ch = 0; ch < lpf_ch; ch++) {
             int16_t fc = (int16_t)voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
+                d, v, NV_PAVS_VOICE_TAR_FCA + ch * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC0);
-            float fc_f = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
             uint16_t q = (uint16_t)voice_get_mask(
-                d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
+                d, v, NV_PAVS_VOICE_TAR_FCA + ch * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC1);
-            float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
             sv_filter *filter = &d->vp.filters[v].svf[ch];
-            setup_svf(filter, fc_f, q_f, F_LP);
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                samples[i][ch] = run_svf(filter, samples[i][ch]);
-                samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
+            if (!s_rs[v].svf_valid[ch] || s_rs[v].last_fc[ch] != fc || s_rs[v].last_q[ch] != q) {
+                float fc_f = clampf(exp2f(fc * (1.0f / 4096.0f)), 0.003906f, 1.0f);
+                float q_f = clampf(q * (1.0f / 32768.0f), 0.079407f, 1.0f);
+                setup_svf(filter, fc_f, q_f, F_LP);
+                s_rs[v].last_fc[ch] = fc;
+                s_rs[v].last_q[ch] = q;
+                s_rs[v].svf_valid[ch] = 1;
             }
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                float s = run_svf(filter, samples[i][ch]);
+                if (s < -1.0f) s = -1.0f;
+                else if (s > 1.0f) s = 1.0f;
+                samples[i][ch] = s;
+            }
+        }
+        if (!stereo) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                samples[i][1] = samples[i][0];
         }
     }
 
@@ -1336,18 +1377,24 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
-    /* Mix into bins */
-    for (int b = 0; b < 8; b++) {
-        float g = ea_value;
-        float hr;
-        if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
-            hr = (float)(1 << d->vp.hrtf_headroom);
-        } else {
-            hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
-        }
-        g *= attenuate(vol[b]) / hr;
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += g * samples[i][b % channels];
+    /* Mix into bins (skip muted vol == 0xFFF or zero-gain bins!) */
+    if (ea_value > 0.0f) {
+        for (int b = 0; b < 8; b++) {
+            uint16_t vb = vol[b] & 0xFFF;
+            if (vb == 0xFFF)
+                continue;
+            float hr;
+            if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
+                hr = (float)(1 << d->vp.hrtf_headroom);
+            } else {
+                hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
+            }
+            float g = ea_value * s_att_lut[vb] / hr;
+            float *mb = mixbins[bin[b]];
+            int ch = stereo ? (b & 1) : 0;
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                mb[i] += g * samples[i][ch];
+            }
         }
     }
 
@@ -1446,6 +1493,8 @@ void apu_vp_get_stats(int *voices, float *mix_peak)
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    if (!s_att_lut_ready)
+        att_lut_init();
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
     g_vp_voices_now = 0;
     s_vp_frames++;
@@ -1481,12 +1530,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     }
     if (g_vp_voices_now > g_vp_voices_max)
         g_vp_voices_max = g_vp_voices_now;
-    for (int b = 0; b < NUM_MIXBINS; b++)
-        for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
-            float a = fabsf(mixbins[b][s]);
-            if (a > g_vp_mix_peak) g_vp_mix_peak = a;
-        }
-    apu_vp_trace_second();
+    if (g_tr_on > 0) {
+        for (int b = 0; b < NUM_MIXBINS; b++)
+            for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
+                float a = fabsf(mixbins[b][s]);
+                if (a > g_vp_mix_peak) g_vp_mix_peak = a;
+            }
+        apu_vp_trace_second();
+    }
     {   /* RECOMP_APU_RING_STATS=1: stale ring reads every 10 s (Linux; the
          * Switch prints them in its [perf] report) */
         static int on = -1;
@@ -1513,7 +1564,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             d->monitor.frame_buf[off + i][0] += isamp[2 * i];
             d->monitor.frame_buf[off + i][1] += isamp[2 * i + 1];
         }
-        memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+        if (!s_att_lut_ready)
+        att_lut_init();
+    memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
         memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
     }
 }

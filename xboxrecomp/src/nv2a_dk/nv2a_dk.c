@@ -59,7 +59,9 @@ extern int  nv2a_exec_busy_percent(void);
 #define DK_CODE_MEM_SZ      (16u << 20)   /* 16 MiB shader code block */
 #define DK_DESC_MEM_SZ      (256u << 10)  /* 256 KiB image+sampler descriptor sets */
 #define DK_CMD_MEM_SZ       (24u << 20)   /* 24 MiB command memory (8 MiB / frame) */
-#define DK_UPLOAD_MEM_SZ    (96u << 20)   /* 96 MiB streaming/staging ring (32 MiB / slot) */
+#define DK_UPLOAD_MEM_SZ    (72u << 20)   /* 72 MiB streaming/staging ring (24 MiB / slot) */
+#define DK_SVBO_MEM_SZ      (24u << 20)   /* 24 MiB persistent GPU-side static VBO cache */
+#define DK_SVBO_SLOTS       2048u
 #define DK_IMG_POOL_SZ      (192u << 20)  /* 192 MiB GPU image pool */
 #define DK_FB_HANDHELD_W    1280u
 #define DK_FB_HANDHELD_H    720u
@@ -67,7 +69,6 @@ extern int  nv2a_exec_busy_percent(void);
 #define DK_FB_DOCKED_H      1080u
 #define DK_SCALE_HANDHELD   1.5f          /* 480 * 1.5  = 720p (1280x720 active with square) */
 #define DK_SCALE_DOCKED     2.25f         /* 480 * 2.25 = 1080p (1920x1080 active with square) */
-#define DK_MIDFRAME_DRAWS   256u          /* submit chunk size for CPU/GPU overlap */
 #define DK_PUSH_CHUNK       1024u
 /* deko3d 0.5.0 dkCmdBufBindVtxBuffers reserves 5 words/buf and writes 6;
  * leaving 256 B slack per slice avoids writing past piece end (thug2-nx). */
@@ -274,6 +275,25 @@ static struct {
     } vcache[DK_VCACHE_SZ];
     uint32_t       vcache_tag;
 
+    /* Persistent 24 MiB GPU-side static VBO cache (avoids re-copying 4+ MB/f of
+     * static city/car meshes from guest RAM every frame). */
+    DkMemBlock     svbo_mem;
+    uint8_t       *svbo_cpu;
+    DkGpuAddr      svbo_gpu;
+    uint32_t       svbo_off;
+    int            svbo_dirty;
+    int            svbo_need_reset;
+    struct {
+        const uint8_t *ptr;
+        uint32_t       bytes;
+        uint32_t       last_frame;
+        uint8_t        is_dynamic;
+        uint8_t        stable_frames;
+        uint8_t        _pad[2];
+        uint64_t       hash;
+        DkGpuAddr      gpu;
+    } svbo[DK_SVBO_SLOTS];
+
     /* Stats & per-phase CPU profiler (in ARM system ticks, active only under MC3_PERF). */
     int               perf_on;
     volatile uint32_t stat_frames;
@@ -288,6 +308,7 @@ static struct {
     uint32_t          stat_cmd_peak;
     uint32_t          stat_vsc_hits;
     uint32_t          stat_vsc_miss;
+    uint32_t          stat_svbo_hits;
     uint32_t          stat_ez_draws;
     uint32_t          stat_at_draws;
     uint32_t          stat_submits;
@@ -399,6 +420,87 @@ static void emit_barrier(DkBarrier mode, uint32_t inv)
     }
 }
 
+static inline uint64_t svbo_hash8(const uint8_t *ptr, uint32_t bytes)
+{
+    uint64_t h = 1469598103934665603ull ^ bytes;
+    uint32_t step = (bytes / 8u) & ~7u;
+    uint32_t i;
+    if (step < 8u) step = 8u;
+    for (i = 0; i + 8u <= bytes; i += step) {
+        uint64_t w;
+        memcpy(&w, ptr + i, 8);
+        h = (h ^ w) * 1099511628211ull;
+    }
+    {
+        uint64_t tail;
+        memcpy(&tail, ptr + bytes - 8u, 8);
+        h = (h ^ tail) * 1099511628211ull;
+    }
+    return h;
+}
+
+static int svbo_lookup_or_upload(const uint8_t *ptr, uint32_t bytes, DkGpuAddr *out_gpu)
+{
+    uint32_t h0, probe;
+    uint64_t hash;
+    int empty = -1;
+
+    if (!g_dk.svbo_cpu || bytes < 512u || bytes > 524288u)
+        return 0;
+
+    h0 = (uint32_t)(((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 15) ^ (bytes * 2654435761u));
+    for (probe = 0; probe < 4u; probe++) {
+        uint32_t idx = (h0 + probe) & (DK_SVBO_SLOTS - 1u);
+        if (g_dk.svbo[idx].ptr == ptr && g_dk.svbo[idx].bytes == bytes) {
+            if (g_dk.svbo[idx].is_dynamic)
+                return 0;
+            /* Once proven static across 4+ frames, verify at most once per frame. */
+            if (g_dk.svbo[idx].last_frame == g_dk.frame_id && g_dk.svbo[idx].stable_frames >= 4u) {
+                *out_gpu = g_dk.svbo[idx].gpu;
+                g_dk.stat_svbo_hits++;
+                return 1;
+            }
+            hash = svbo_hash8(ptr, bytes);
+            if (g_dk.svbo[idx].hash == hash) {
+                if (g_dk.svbo[idx].last_frame != g_dk.frame_id && g_dk.svbo[idx].stable_frames < 255u)
+                    g_dk.svbo[idx].stable_frames++;
+                g_dk.svbo[idx].last_frame = g_dk.frame_id;
+                *out_gpu = g_dk.svbo[idx].gpu;
+                g_dk.stat_svbo_hits++;
+                return 1;
+            }
+            /* Guest CPU modified this buffer: mark dynamic and stream via ring
+             * so we never overwrite an in-flight static GPU VBO. */
+            g_dk.svbo[idx].is_dynamic = 1;
+            return 0;
+        }
+        if (!g_dk.svbo[idx].ptr && empty < 0)
+            empty = (int)idx;
+    }
+    if (empty < 0)
+        return 0;
+    {
+        uint32_t off = align_up(g_dk.svbo_off, 16u);
+        if (off > DK_SVBO_MEM_SZ || bytes > DK_SVBO_MEM_SZ - off) {
+            g_dk.svbo_need_reset = 1;
+            return 0;
+        }
+        hash = svbo_hash8(ptr, bytes);
+        memcpy(g_dk.svbo_cpu + off, ptr, bytes);
+        g_dk.svbo_off = off + bytes;
+        g_dk.svbo[empty].ptr = ptr;
+        g_dk.svbo[empty].bytes = bytes;
+        g_dk.svbo[empty].last_frame = g_dk.frame_id;
+        g_dk.svbo[empty].is_dynamic = 0;
+        g_dk.svbo[empty].stable_frames = 0;
+        g_dk.svbo[empty].hash = hash;
+        g_dk.svbo[empty].gpu = g_dk.svbo_gpu + off;
+        g_dk.svbo_dirty = 1;
+        *out_gpu = g_dk.svbo[empty].gpu;
+        return 1;
+    }
+}
+
 static void sync_gpu_caches(int need_full)
 {
     uint32_t inv = 0;
@@ -409,6 +511,10 @@ static void sync_gpu_caches(int need_full)
         inv |= DkInvalidateFlags_Descriptors;
     if (dk_shader_take_code_dirty(g_dk.sh))
         inv |= DkInvalidateFlags_Shader;
+    if (g_dk.svbo_dirty) {
+        inv |= DkInvalidateFlags_L2Cache;
+        g_dk.svbo_dirty = 0;
+    }
     if (need_full || g_dk.pending_transfer) {
         mode = DkBarrier_Full;
         inv |= DkInvalidateFlags_Image;
@@ -475,6 +581,14 @@ static void cmdbuf_begin_frame(void)
     if (g_dk.cmd_open)
         return;
     dkFenceWait(&g_dk.frame_fences[g_dk.slot], -1);
+    if (g_dk.svbo_need_reset) {
+        uint32_t fi;
+        for (fi = 0; fi < DK_FRAMES; fi++)
+            dkFenceWait(&g_dk.frame_fences[fi], -1);
+        g_dk.svbo_off = 0;
+        memset(g_dk.svbo, 0, sizeof(g_dk.svbo));
+        g_dk.svbo_need_reset = 0;
+    }
     dk_img_pool_drain_slot(&g_dk.img_pool, g_dk.slot);
     dkCmdBufClear(g_dk.cb);
     dkCmdBufAddMemory(g_dk.cb, g_dk.cmd_mem, g_dk.slot * slot_sz, first_sz - DK_CMD_SLACK);
@@ -783,6 +897,14 @@ static int dk_init(void)
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_ZeroFillInit;
     g_dk.ubo_mem = dkMemBlockCreate(&mm);
 
+    dkMemBlockMakerDefaults(&mm, g_dk.dev, DK_SVBO_MEM_SZ);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_dk.svbo_mem = dkMemBlockCreate(&mm);
+    if (g_dk.svbo_mem) {
+        g_dk.svbo_cpu = (uint8_t *)dkMemBlockGetCpuAddr(g_dk.svbo_mem);
+        g_dk.svbo_gpu = dkMemBlockGetGpuAddr(g_dk.svbo_mem);
+    }
+
     if (!g_dk.code_mem || !g_dk.desc_mem || !g_dk.cmd_mem || !g_dk.ubo_mem ||
         !dk_upload_init(&g_dk.upload, g_dk.dev, DK_UPLOAD_MEM_SZ, DK_FRAMES) ||
         !dk_img_pool_init(&g_dk.img_pool, g_dk.dev, DK_IMG_POOL_SZ)) {
@@ -987,16 +1109,23 @@ static uint32_t zconv_pass(const DkSurf *zs, int abgr)
     const DkImageView *cv;
     DkFixedUniforms u;
     DkResHandle h;
+    uint32_t zw, zh;
 
     if (!fs || !zs->is_depth)
         return dk_tex_white_desc(g_dk.tex);
 
+    /* zconv is consumed by MC3's 384x240 depth-blur / headlight pass: rendering
+     * at logical size (e.g. 768x480) keeps 2x oversampling over 384x240 while
+     * saving 2.25x fillrate at 720p and 5.4x fillrate at 1080p. */
+    zw = (zs->lw && zs->lw < zs->pw) ? zs->lw : zs->pw;
+    zh = (zs->lh && zs->lh < zs->ph) ? zs->lh : zs->ph;
+
     /* Skip re-converting if this exact depth surface/seq/format is already in zconv_img. */
     if (g_dk.zconv_desc && g_dk.zconv_va == zs->va && g_dk.zconv_seq == zs->drawn_seq &&
-        g_dk.zconv_w == zs->pw && g_dk.zconv_h == zs->ph && g_dk.zconv_abgr == abgr)
+        g_dk.zconv_w == zw && g_dk.zconv_h == zh && g_dk.zconv_abgr == abgr)
         return g_dk.zconv_desc;
 
-    if (!g_dk.zconv_desc || g_dk.zconv_w != zs->pw || g_dk.zconv_h != zs->ph) {
+    if (!g_dk.zconv_desc || g_dk.zconv_w != zw || g_dk.zconv_h != zh) {
         DkImageLayoutMaker lm;
         DkImageLayout layout;
         uint32_t off, zsz;
@@ -1004,9 +1133,9 @@ static uint32_t zconv_pass(const DkSurf *zs, int abgr)
         lm.type = DkImageType_2D;
         lm.format = DkImageFormat_RGBA8_Unorm;
         lm.flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
-        lm.dimensions[0] = zs->pw;
-        lm.dimensions[1] = zs->ph;
-        dk_fix_tile_size(&lm, zs->ph);
+        lm.dimensions[0] = zw;
+        lm.dimensions[1] = zh;
+        dk_fix_tile_size(&lm, zh);
         dkImageLayoutInitialize(&layout, &lm);
         zsz = (uint32_t)dkImageLayoutGetSize(&layout);
         if (g_dk.zconv_bytes > 0)
@@ -1023,8 +1152,8 @@ static uint32_t zconv_pass(const DkSurf *zs, int abgr)
         if (!g_dk.zconv_desc)
             g_dk.zconv_desc = dk_tex_alloc_desc(g_dk.tex);
         dk_tex_write_img_desc(g_dk.tex, g_dk.zconv_desc, &g_dk.zconv_view);
-        g_dk.zconv_w = zs->pw;
-        g_dk.zconv_h = zs->ph;
+        g_dk.zconv_w = zw;
+        g_dk.zconv_h = zh;
     }
 
     sync_gpu_caches(0);
@@ -1040,7 +1169,7 @@ static uint32_t zconv_pass(const DkSurf *zs, int abgr)
     memset(&u, 0, sizeof(u));
     u.p0[0] = abgr ? 1.0f : 0.0f;
     h = dkMakeTextureHandle(zs->z_desc_id, dk_tex_default_sampler(g_dk.tex));
-    draw_fullscreen_pass(fs, zs->pw, zs->ph, &u, &h, 1);
+    draw_fullscreen_pass(fs, zw, zh, &u, &h, 1);
     g_dk.pending_render = 1;
     emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
     g_dk.zconv_va = zs->va;
@@ -1975,6 +2104,19 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
                         }
                     }
 
+                    if (!found && svbo_lookup_or_upload(ptr, bytes, &gpu)) {
+                        found = 1;
+                        if (b->vtx_epoch != 0) {
+                            uint32_t k = (uint32_t)(((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 14)) & (DK_VCACHE_SZ - 1u);
+                            g_dk.vcache[k].tag = g_dk.vcache_tag;
+                            g_dk.vcache[k].epoch = b->vtx_epoch;
+                            g_dk.vcache[k].ptr = ptr;
+                            g_dk.vcache[k].stride = stride;
+                            g_dk.vcache[k].bytes = bytes;
+                            g_dk.vcache[k].gpu = gpu;
+                        }
+                    }
+
                     if (!found) {
                         void *dst = dk_upload_alloc(&g_dk.upload, bytes, 16u, &gpu);
                         if (!dst) {
@@ -2283,8 +2425,7 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     if (cs->w >= 640u && cs->h >= 400u)
         g_dk.last_surf = cs;
     g_dk.stat_draws++;
-    if (++g_dk.sub_draws >= DK_MIDFRAME_DRAWS)
-        cmdbuf_flush_midframe();
+    g_dk.sub_draws++;
     if (g_dk.perf_on) {
         t7 = armGetSystemTick();
         g_dk.prof_draw += t7 - t6;
@@ -2379,9 +2520,8 @@ static void dk_flip(void)
     sync_gpu_caches(g_dk.pending_transfer);
     if (g_dk.pending_render)
         emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
-    dkCmdBufBindRenderTargets(g_dk.cb, &fbv, 1, NULL);
 
-    if (g_dk.last_surf && (fxaa_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PRESENT_FXAA, DK_STAGE_FRAGMENT)) != NULL) {
+    if (g_dk.last_surf) {
         DkSurf *s = g_dk.last_surf;
         uint32_t vw = present_width(s);
         uint32_t sw = to_stored(vw, s->pw, s->w);
@@ -2408,15 +2548,6 @@ static void dk_flip(void)
                 rect[2] = nw;
             }
             held43 = 1;
-        }
-
-        /* Skip 8 MiB swapchain clear when present covers every pixel (16:9 gameplay). */
-        if (rect[0] > 0 || rect[1] > 0 || (uint32_t)rect[2] < g_dk.fb_w || (uint32_t)rect[3] < g_dk.fb_h) {
-            sc.x = 0; sc.y = 0; sc.width = g_dk.fb_w; sc.height = g_dk.fb_h;
-            dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
-            dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
-        } else {
-            dkCmdBufDiscardColor(g_dk.cb, 0);
         }
 
         full[0] = 0.0f;
@@ -2447,6 +2578,7 @@ static void dk_flip(void)
             do_fill = 1;
         }
 
+        /* Run 1x1 fill_steady BEFORE binding swapchain fbv (avoids fbv->steady->fbv switch). */
         if (do_fill && g_dk.steady_on && !g_dk.fill_freeze) {
             const DkShader *fs_st = dk_shader_fixed(g_dk.sh, DK_SH_FS_FILL_STEADY, DK_STAGE_FRAGMENT);
             if (fs_st) {
@@ -2465,11 +2597,30 @@ static void dk_flip(void)
                 draw_fullscreen_pass(fs_st, 1, 1, &su, shs, 2);
                 dkCmdBufBarrier(g_dk.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
                 g_dk.steady_cur = nxt;
-                dkCmdBufBindRenderTargets(g_dk.cb, &fbv, 1, NULL);
             }
         }
 
-        {
+        /* Bind swapchain fbv once; skip 8 MiB clear when present covers full screen. */
+        dkCmdBufBindRenderTargets(g_dk.cb, &fbv, 1, NULL);
+        if (rect[0] > 0 || rect[1] > 0 || (uint32_t)rect[2] < g_dk.fb_w || (uint32_t)rect[3] < g_dk.fb_h) {
+            sc.x = 0; sc.y = 0; sc.width = g_dk.fb_w; sc.height = g_dk.fb_h;
+            dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
+            dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            dkCmdBufDiscardColor(g_dk.cb, 0);
+        }
+
+        /* Choose leanest specialized present shader (zero dead bars() in hot FXAA path). */
+        if (do_fill && !g_dk.steady_on)
+            fxaa_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PRESENT_BARS, DK_STAGE_FRAGMENT);
+        else if (g_dk.fxaa_on)
+            fxaa_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PRESENT_FXAA, DK_STAGE_FRAGMENT);
+        else
+            fxaa_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PRESENT_FAST, DK_STAGE_FRAGMENT);
+        if (!fxaa_fs)
+            fxaa_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PRESENT_FXAA, DK_STAGE_FRAGMENT);
+
+        if (fxaa_fs) {
             uint32_t flags = (do_fill ? 1u : 0u)
                            | ((do_fill && g_dk.steady_on) ? 2u : 0u)
                            | (g_dk.fxaa_on ? 4u : 0u)
@@ -2492,6 +2643,7 @@ static void dk_flip(void)
             draw_fullscreen_rect(fxaa_fs, rect[0], rect[1], (uint32_t)rect[2], (uint32_t)rect[3], &u, hs, 2);
         }
     } else {
+        dkCmdBufBindRenderTargets(g_dk.cb, &fbv, 1, NULL);
         sc.x = 0; sc.y = 0; sc.width = g_dk.fb_w; sc.height = g_dk.fb_h;
         dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
         dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -2621,12 +2773,13 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     dk_tex_take_stats(g_dk.tex, &tx_st, &tx_fast, &tx_hs, &tx_hf, &tx_up);
     nv2a_pb_prof_stats(dframes, pb_buf, sizeof(pb_buf));
     snprintf(out, n,
-             "DK %.1f/s %ux%u dr=%u(ez=%u at=%u sub=%u) cl=%u bl=%u up=%uK/%uK cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
+             "DK %.1f/s %ux%u dr=%u(ez=%u at=%u sub=%u) cl=%u bl=%u up=%uK/%uK svbo=%uK(h=%u) cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
              secs > 0.0 ? (double)dframes / secs : 0.0,
              g_dk.fb_w, g_dk.fb_h,
              g_dk.stat_draws, g_dk.stat_ez_draws, g_dk.stat_at_draws, g_dk.stat_submits,
              g_dk.stat_clears, g_dk.stat_blits,
              g_dk.stat_up_peak >> 10, g_dk.upload.slot_size >> 10,
+             g_dk.svbo_off >> 10, g_dk.stat_svbo_hits,
              g_dk.stat_cmd_peak >> 10,
              g_dk.stat_vsc_hits, g_dk.stat_vsc_miss,
              g_dk.img_pool.off >> 10,
@@ -2637,6 +2790,7 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     g_dk.stat_ez_draws = 0;
     g_dk.stat_at_draws = 0;
     g_dk.stat_submits = 0;
+    g_dk.stat_svbo_hits = 0;
     g_dk.stat_clears = 0;
     g_dk.stat_blits = 0;
     g_dk.stat_sgn_draws = 0;

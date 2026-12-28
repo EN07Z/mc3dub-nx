@@ -103,6 +103,8 @@ static inline uint64_t dk_game_fs_atest_key(const void *psh_key, size_t psh_key_
 #define DK_SH_FS_MOVIE_YUV     "fixed:fs_movie_yuv"
 #define DK_SH_FS_UI_SCALE      "fixed:fs_ui_scale"
 #define DK_SH_FS_PRESENT_FXAA  "fixed:fs_present_fxaa"
+#define DK_SH_FS_PRESENT_FAST  "fixed:fs_present_fast"
+#define DK_SH_FS_PRESENT_BARS  "fixed:fs_present_bars"
 #define DK_SH_FS_FILL_STEADY   "fixed:fs_fill_steady"
 #define DK_SH_FS_TOUCHPAD      "fixed:fs_touchpad"
 #define DK_SH_FS_PLACEHOLDER   "fixed:fs_placeholder"

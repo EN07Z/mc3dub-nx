@@ -917,6 +917,53 @@ void xbox_nx_raise_host_thread(void)
 }
 
 #if defined(__SWITCH__)
+static int nx_pin_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_NX_PIN");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
+/* Dedicated 3-core Switch layout (RECOMP_NX_PIN=1, default):
+ *   Core 0 = game:0 (main Xbox game thread)
+ *   Core 1 = nv2a_ack_thread (pushbuffer walker + Deko3D renderer)
+ *   Core 2 = APU, timer, guest workers, and I/O threads
+ * Keeps game:0 and nv2a_ack_thread permanently cache-hot without time-slicing
+ * or migrating onto each other's core. */
+void xbox_nx_pin_core(int core)
+{
+    u64 mask = 0;
+    if (!nx_pin_enabled() || core < 0 || core > 2)
+        return;
+    if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+        return;
+    mask &= 0x7u;
+    if (!(mask & (1ull << core)))
+        return;
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, (u32)(1u << core));
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3A);
+}
+
+void xbox_nx_pin_mask(int ideal_core, uint32_t core_mask, int prio)
+{
+    u64 avail = 0;
+    if (!nx_pin_enabled())
+        return;
+    if (R_FAILED(svcGetInfo(&avail, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+        return;
+    core_mask &= (uint32_t)(avail & 0x7u);
+    if (core_mask) {
+        if (ideal_core < 0 || ideal_core > 2 || !(core_mask & (1u << ideal_core)))
+            ideal_core = __builtin_ctz(core_mask);
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal_core, core_mask);
+    }
+    if (prio > 0)
+        svcSetThreadPriority(CUR_THREAD_HANDLE, prio);
+}
+
 void xbox_nx_spread_thread(void)
 {
     static int next = 1;                 /* core 0 is the loader's main thread */
@@ -926,6 +973,13 @@ void xbox_nx_spread_thread(void)
     if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
         return;
     mask &= 0x7u;
+    if (nx_pin_enabled() && (mask & 0x4u)) {
+        static int logged;
+        if (!logged++)
+            fprintf(stderr, "  [NX] dedicated 3-core pinning active (C0=game, C1=nv2a/dk, C2=bg/workers)\n");
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x4u);
+        return;
+    }
     if (xbox_guest_core() >= 0 && (mask & ~(1u << xbox_guest_core())))
         mask &= ~(1u << xbox_guest_core());   /* that core is the guest's */
     if (!mask || !(mask & (mask - 1)))
@@ -1026,6 +1080,8 @@ void xbox_nx_thread_report(double interval_s)
     fprintf(stderr, "%s\n", line);
 }
 #else
+void xbox_nx_pin_core(int core) { (void)core; }
+void xbox_nx_pin_mask(int ideal_core, uint32_t core_mask, int prio) { (void)ideal_core; (void)core_mask; (void)prio; }
 void xbox_nx_spread_thread(void) { }
 void xbox_nx_track_thread(void *entry) { (void)entry; }
 void xbox_nx_retag_thread(void *entry) { (void)entry; }

@@ -674,9 +674,9 @@ uint32_t dk_tex_cube_face_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t l
     return (n + 127u) & ~127u;
 }
 
-/* Fast 64-point 64-bit sampled hash for static swizzled/DXT/cube textures
- * (4x fewer DRAM cache-line fetches than 256x32-bit; any detected change
- * immediately upgrades to bytes_hash_full for exact byte verification). */
+/* Fast 16-point 64-bit sampled hash for static textures (4x fewer DRAM cache
+ * misses than 64-point; catches VRAM recycling immediately, while any detected
+ * change upgrades to bytes_hash_full for exact byte verification). */
 static uint32_t bytes_hash(uint32_t va, uint32_t bytes)
 {
     const uint8_t *mem = (const uint8_t *)((uintptr_t)g_xbox_mem_offset + va);
@@ -688,7 +688,7 @@ static uint32_t bytes_hash(uint32_t va, uint32_t bytes)
             h = (h ^ mem[i]) * 1099511628211ull;
         return (uint32_t)(h ^ (h >> 32));
     }
-    step = bytes / 64u;
+    step = bytes / 16u;
     if (step < 8u) step = 8u;
     step &= ~7u;
     for (i = 0; i + 8u <= bytes; i += step) {
@@ -1113,10 +1113,11 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             return h;
         }
 
-        /* Compute content hash (sampled for static swizzled/DXT/cube; full for linear/dynamic). */
+        /* Compute content hash: fast 16-point sample for static textures (already
+         * hashes every 8 bytes for <= 128 B textures); full hash only for dynamic textures. */
         {
             uint32_t own = is_cube ? (face_bytes * 6u) : tex_own_bytes(fmt, w, h, pitch, levels);
-            if (!is_cube && (is_lin || must_recheck)) {
+            if (!is_cube && must_recheck) {
                 hash32 = bytes_hash_full(tex_va, own);
                 tc->stat_h_full++;
             } else {

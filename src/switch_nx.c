@@ -351,6 +351,21 @@ void switch_boot(void)
     }
     /* Keep the console awake through long loads and movies. */
     appletSetMediaPlaybackState(true);
+    /* Request Nintendo's official stock handheld 3D GPU performance profile
+     * (0x00020004 = Cpu1020MhzGpu384MhzEmc1331Mhz instead of eco 307.2 MHz).
+     * RECOMP_NX_GPU_384=0 keeps the default eco 307.2 MHz tier. */
+    {
+        const char *e = getenv("RECOMP_NX_GPU_384");
+        if (!(e && e[0] == '0')) {
+            Result rc = apmInitialize();
+            if (R_SUCCEEDED(rc)) {
+                rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x00020004u);
+                apmExit();
+            }
+            printf("[switch] handheld GPU profile 0x00020004 (384 MHz): %s (0x%X)\n",
+                   R_SUCCEEDED(rc) ? "ok" : "unavailable", rc);
+        }
+    }
     /* Video capture (the Capture button's 30 s clips): with VideoCapture
      * "Enabled" in the host's NACP (our forwarders', switch/nsp.sh) the
      * application must hand the system its recording buffer, 96 MB, or a
