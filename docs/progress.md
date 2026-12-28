@@ -155,8 +155,30 @@
   - Verified `-ldeko3d` only in `build.ninja` (zero Mesa/EGL/GL/`drm_nouveau`; only `switch_egl_stubs.c` stub in ELF).
   - Staged `mcdub3remix-nx-eur.nro`, 112-module `shaders\mc3dub.dkpk`, quiet production `mcdub3remix_env.txt`, `mcdub3remix_env.example.txt`, `README_TEST.txt`, and `debug\mcdub3remix-nx-eur.elf`.
 
+### Step 10: Footage Diagnosis, Minimap Border Fix, 720p/1080p Defaults & GPU/CPU/Pipeline Optimization (`r7-deko3d-res-opt`)
+- **Real Switch footage diagnosis (`media_1798488408437_ceb1510d.mp4`, handheld `r6-deko3d-opt`)**:
+  - Explained why FPS dropped to 22–27 even when CPU (66–80%) and GPU (62–73%) weren't at 100%:
+    1. Every compiled game fragment shader emitted an unconditional `discard` (`KIL`), disabling Maxwell Early-Z + Zcull on all 3D city overdraw (`GPU 86–91% @ 307.2 MHz` = `29–30 ms` at 30 FPS even at 480p!), compounded by missing Maxwell Tiled Cache, uncompressed `Z24S8`, and redundant cardinal taps in `fs_present_fxaa`.
+    2. Complete CPU/GPU pipeline serialization: `nv2a_dk` submitted nothing until `dk_flip()`, which ran **after** `NV097_FLIP_STALL`'s vblank wait. Any frame over `33.33 ms` missed VSync #2 and stalled to VSync #3 (`50 ms` = 20 FPS), leaving both GPU (`27–29 ms / 43.5 ms` = `62–67%`) and CPU idle during the missed-vsync gap.
+    3. Uncontended GIL takes (`~82k/s`) fired unconditional `WakeAllConditionVariable` broadcasts plus `2× QPC` and `xbox_gil_stat_take`/`kmw_add` mutexes even with `MC3_PERF` off.
+- **RenderDoc root-cause fix for thin square minimap borders (`work-remix\emu_runs\rdc_minimap2\capture_02_frame7197.rdc`)**:
+  - `event 9153` (`dk_clear`, `SET_CLEAR_RECT` logical `x=47..175, y=323..451`, `DkColorMask_A` alpha=0) used round-to-nearest `to_stored()`, clearing `x=[56..206]`, whereas `event 9208` (the `DstAlpha`/`InvDstAlpha` minimap background quad with `u_vpoff = (0.53125, 0.53125)`) rasterized `x=[56..207]`, leaving column `x=207` (and `y=451` on real Maxwell) blending against uncleared 3D scene alpha as a crisp 1-px dark border.
+  - Switched `dk_clear()` (`SET_CLEAR_RECT`) and `dk_surface_scissor()` (`SURFACE_CLIP`) to `to_stored_ceil()`, plus a `±1 px` safety margin on alpha-only sub-rect clears (`(flags & 0xF0u) == 0x80u && !(flags & 0x3u)`).
+- **Default 720p handheld / 1080p docked + live mode switching (`nv2a_dk.c`, `dk_surf.{h,c}`, `switch/mcdub3_env.example.txt`)**:
+  - Default `RECOMP_GL_SCALE=auto`: **handheld `1280x720`** (`scale=1.5`, `1365x720` RT) and **docked `1920x1080`** (`scale=2.25`, `2048x1080` RT), with automatic live dock/undock & ReverseNX-RT reconfiguration (`dk_reconfigure_display()`, `dk_surf_cache_rescale()`, live SaltyNX `RES` heartbeat).
+- **GPU, pipeline-overlap & CPU optimizations (`dk_pack.h`, `tools/dk_emit.c`, `tools/dk_shaders.py`, `nv2a_dk.c`, `dk_surf.{h,c}`, `nv2a_backend.h`, `nv2a_pb_exec.c`, `kernel_bridge.c`)**:
+  - Dual-variant shader pack (`mc3dub.dkpk` rebuilt: **197 DKSH modules, 348.5 KiB, 0 `uam` failures**): fast **Early-Z** FS (`layout(early_fragment_tests) in;`, no `discard`) selected whenever alpha-test & signed-blend are inactive (**70–78% of all racing draws**), paired with full alpha-test/signed-blend variant when active.
+  - Enabled Maxwell **Tiled Cache** (`DkTiledCacheOp_Enable`, `RECOMP_DK_TILED_CACHE=1`), hardware **`Z24S8` compression** (`DkImageFlags_HwCompression`, `RECOMP_DK_Z_COMPRESS=1`) + explicit `dkCmdBufResolveDepthValues()` before `zconv_pass`, full-screen swapchain **`dkCmdBufDiscardColor()`** (skips 8.3 MB/frame clear at 1080p), and deduplicated 4 redundant cardinal texture taps in `fixed:fs_present_fxaa`.
+  - Added **mid-frame GPU command submission** every 256 draws (`cmdbuf_flush_midframe()`) and **pre-vblank `Nv2aBackend::flush()`** before `NV097_FLIP_STALL`'s vblank wait so the GPU renders concurrently instead of waiting until after vblank.
+  - Eliminated uncontended `WakeAllConditionVariable` broadcasts in `gil_unlock()` and gated GIL `QPC`/stat/mutex calls behind cached `gil_perf_on()` (`MC3_PERF != NULL`) in `kernel_bridge.c`.
+- **Dual-mode verification in Ryujinx & ELF link audit (`r21_1080p_opt`, `r22_720p_opt`)**:
+  - **1080p docked (`r21_1080p_opt`)**: `docked 1920x1080, scale=2.25(auto)`, `2048x1080` RTs, `pool=107 MiB/192 MiB`, `cmd=320–384 KiB`, `m=0` (`112/197`), **70–76% Early-Z draws**, ~6–7 mid-frame GPU submits/f, **zero minimap border at 3× zoom**, crisp 1080p racing/L/ZL/R/B/Map/Pause.
+  - **720p handheld (`r22_720p_opt`)**: `handheld 1280x720, scale=1.5(auto)`, `1365x720` RTs, `pool=65 MiB/192 MiB`, `cmd=256–320 KiB`, `m=0` (`112/197`), **72–78% Early-Z draws**, **zero minimap border at 3× zoom**, crisp 720p racing/L/Pause.
+  - **ELF & link audit**: zero Mesa/EGL/GL/`drm_nouveau` libraries linked (`eglInitialize` resolves strictly to our 2-instruction `return 0` stub in `switch_egl_stubs.c:16`).
+  - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r7-deko3d-res-opt\` (`mcdub3remix-nx-eur.nro`, 197-module `shaders\mc3dub.dkpk`, `mcdub3remix_env.txt`, `mcdub3remix_env.example.txt`, `README_TEST.txt`, `debug\mcdub3remix-nx-eur.elf`).
+
 ### Next Steps
-- Test `build\r6-deko3d-opt\` on real Nintendo Switch hardware (console hardware decides real FPS & CPU load; verify minimap, `L` button, reflections, and Status Monitor Overlay).
+- Test `build\r7-deko3d-res-opt\` on real Nintendo Switch hardware in handheld (720p) and docked (1080p) modes + live dock/undock & ReverseNX-RT (copy BOTH `mcdub3remix-nx-eur.nro` AND the 197-module `shaders/mc3dub.dkpk`; console decides final FPS).
 - Extended playthrough (career progression, Atlanta/Detroit/Tokyo, rain, garage customization) to capture any remaining `ProgRec`s via `progcache_missing.bin` into `mc3dub.dkpk`.
 - Complete remaining optional parity items (`hd_pack` background upload hook, `RECOMP_GL_UI_SCALE`, `RECOMP_GL_DUMP` / F12 frame dumps, and removing `MC3_VULKAN` from Switch build options once signed off).
 

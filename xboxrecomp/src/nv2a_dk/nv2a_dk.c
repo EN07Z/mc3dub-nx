@@ -47,6 +47,7 @@
 extern void saltynx_heartbeat(uint32_t width, uint32_t height);
 extern void saltynx_update(double fps_last_second, double fps_average,
                            uint32_t width, uint32_t height, uint64_t frames);
+extern int  saltynx_is_docked(int real_docked);
 extern int  nv2a_exec_busy_percent(void);
 
 #ifndef XBOXRECOMP_APP_NAME
@@ -60,8 +61,13 @@ extern int  nv2a_exec_busy_percent(void);
 #define DK_CMD_MEM_SZ       (24u << 20)   /* 24 MiB command memory (8 MiB / frame) */
 #define DK_UPLOAD_MEM_SZ    (96u << 20)   /* 96 MiB streaming/staging ring (32 MiB / slot) */
 #define DK_IMG_POOL_SZ      (192u << 20)  /* 192 MiB GPU image pool */
-#define DK_FB_W             1280u
-#define DK_FB_H             720u
+#define DK_FB_HANDHELD_W    1280u
+#define DK_FB_HANDHELD_H    720u
+#define DK_FB_DOCKED_W      1920u
+#define DK_FB_DOCKED_H      1080u
+#define DK_SCALE_HANDHELD   1.5f          /* 480 * 1.5  = 720p (1280x720 active with square) */
+#define DK_SCALE_DOCKED     2.25f         /* 480 * 2.25 = 1080p (1920x1080 active with square) */
+#define DK_MIDFRAME_DRAWS   256u          /* submit chunk size for CPU/GPU overlap */
 #define DK_PUSH_CHUNK       1024u
 /* deko3d 0.5.0 dkCmdBufBindVtxBuffers reserves 5 words/buf and writes 6;
  * leaving 256 B slack per slice avoids writing past piece end (thug2-nx). */
@@ -113,10 +119,17 @@ static struct {
     DkSwapchain    swapchain;
     DkImage        fb_imgs[DK_FRAMES];
     DkImageView    fb_views[DK_FRAMES];
+    uint32_t       fb_off[DK_FRAMES];
+    uint32_t       fb_bytes[DK_FRAMES];
+    uint32_t       fb_w, fb_h;
+    int            docked;
+    int            scale_auto;
+    uint32_t       swap_interval;
     DkFence        frame_fences[DK_FRAMES];
     uint32_t       slot;
     uint32_t       frame_id;
     int            cmd_open;
+    uint32_t       sub_draws;
     uint32_t       cmd_used[DK_FRAMES];
     DkMemBlock     cmd_overflow[DK_FRAMES][DK_MAX_CMD_OVERFLOW];
     uint32_t       cmd_overflow_sz[DK_FRAMES][DK_MAX_CMD_OVERFLOW];
@@ -174,10 +187,13 @@ static struct {
     int            movie_hd;
     float          movie_scale;
     int            flip_y;
+    int            tiled_cache_on;
+    int            z_compress_on;
 
     /* O(1) shader caches */
     const DkShader *vs_fixed_sh;
     int             last_fs_valid;
+    int             last_fs_need_at;
     Nv2aPshKey      last_fs_pk;
     const DkShader *last_fs_sh;
     struct {
@@ -186,6 +202,7 @@ static struct {
     } vp_cache[DK_VP_CACHE_SZ];
     struct {
         uint8_t         valid;
+        uint8_t         need_at;
         Nv2aPshKey      pk;
         const DkShader *sh;
     } fs_cache[DK_FS_CACHE_SZ];
@@ -271,6 +288,9 @@ static struct {
     uint32_t          stat_cmd_peak;
     uint32_t          stat_vsc_hits;
     uint32_t          stat_vsc_miss;
+    uint32_t          stat_ez_draws;
+    uint32_t          stat_at_draws;
+    uint32_t          stat_submits;
     uint64_t          prof_surf;
     uint64_t          prof_tex;
     uint64_t          prof_sh;
@@ -310,6 +330,14 @@ static inline uint32_t to_stored(uint32_t v, uint32_t stored, uint32_t logical)
 {
     if (!logical) return v;
     return (uint32_t)(((uint64_t)v * stored + (logical >> 1)) / logical);
+}
+
+/* Exact ceiling pixel boundary matching nv2a_snap()'s (v * s + 0.5) edge rule:
+ * pixel i (center i + 0.5) is covered iff ceil(v0 * s) <= i < ceil(v1 * s). */
+static inline uint32_t to_stored_ceil(uint32_t v, uint32_t stored, uint32_t logical)
+{
+    if (!logical) return v;
+    return (uint32_t)(((uint64_t)v * stored + (logical - 1u)) / logical);
 }
 
 static inline uint64_t dk_prof_tick(void)
@@ -361,7 +389,7 @@ static DkGpuAddr upload_ubo(const void *data, uint32_t total_sz, DkGpuAddr fallb
 
 static void emit_barrier(DkBarrier mode, uint32_t inv)
 {
-    if (mode == DkBarrier_Full && g_dk.pending_render)
+    if (g_dk.tiled_cache_on && mode == DkBarrier_Full && g_dk.pending_render)
         dkCmdBufTiledCacheOp(g_dk.cb, DkTiledCacheOp_Flush);
     dkCmdBufBarrier(g_dk.cb, mode, inv);
     if (mode != DkBarrier_None) {
@@ -467,6 +495,8 @@ static void cmdbuf_begin_frame(void)
     g_dk.st.last_fsu_valid = 0;
 
     dk_tex_bind_sets(g_dk.tex, g_dk.cb);
+    if (g_dk.tiled_cache_on)
+        dkCmdBufTiledCacheOp(g_dk.cb, DkTiledCacheOp_Enable);
     /* Invalidate GPU L2 & shader/constant caches for the recycled upload ring slot. */
     dkCmdBufBarrier(g_dk.cb, DkBarrier_None, DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader);
     dk_tex_ensure_uploaded(g_dk.tex, g_dk.cb, &g_dk.upload);
@@ -487,7 +517,25 @@ static void cmdbuf_begin_frame(void)
 
     g_dk.pending_render = 0;
     g_dk.pending_transfer = 0;
+    g_dk.sub_draws = 0;
     g_dk.cmd_open = 1;
+}
+
+/* Mid-frame submission: finishes the current command list and kicks the GPU
+ * immediately while keeping g_dk.cb open on the remaining command/upload slice
+ * of the same frame slot (all bound GPU state remains intact across lists). */
+static void cmdbuf_flush_midframe(void)
+{
+    DkCmdList list;
+    if (!g_dk.cmd_open || g_dk.sub_draws == 0)
+        return;
+    list = dkCmdBufFinishList(g_dk.cb);
+    if (dk_check_queue("midframe submit")) {
+        dkQueueSubmitCommands(g_dk.queue, list);
+        dkQueueFlush(g_dk.queue);
+    }
+    g_dk.sub_draws = 0;
+    g_dk.stat_submits++;
 }
 
 static void cmdbuf_submit_flush(int signal_fence)
@@ -502,6 +550,8 @@ static void cmdbuf_submit_flush(int signal_fence)
             dkQueueSignalFence(g_dk.queue, &g_dk.frame_fences[g_dk.slot], false);
         dkQueueFlush(g_dk.queue);
     }
+    g_dk.sub_draws = 0;
+    g_dk.stat_submits++;
     g_dk.cmd_open = 0;
 }
 
@@ -526,17 +576,116 @@ static void clear_fresh_depth(const DkSurf *zs)
     invalidate_gpu_state();
 }
 
+static int dk_query_docked(void)
+{
+    int real_docked = (appletGetOperationMode() == AppletOperationMode_Console) ? 1 : 0;
+    return saltynx_is_docked(real_docked) ? 1 : 0;
+}
+
+static int dk_create_swapchain(uint32_t w, uint32_t h)
+{
+    DkImageLayoutMaker lm;
+    DkImageLayout fb_layout;
+    DkSwapchainMaker scm;
+    const DkImage *fb_ptrs[DK_FRAMES];
+    uint32_t fb_sz, fb_align, i;
+    NWindow *nwin = nwindowGetDefault();
+
+    if (nwin) {
+        nwindowSetDimensions(nwin, w, h);
+        nwindowSetTransform(nwin, 0);
+    }
+    dkImageLayoutMakerDefaults(&lm, g_dk.dev);
+    lm.type = DkImageType_2D;
+    lm.format = DkImageFormat_RGBA8_Unorm;
+    lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
+    lm.dimensions[0] = w;
+    lm.dimensions[1] = h;
+    lm.mipLevels = 1;
+    dkImageLayoutInitialize(&fb_layout, &lm);
+    fb_sz = (uint32_t)dkImageLayoutGetSize(&fb_layout);
+    fb_align = dkImageLayoutGetAlignment(&fb_layout);
+    for (i = 0; i < DK_FRAMES; i++) {
+        uint32_t off = dk_img_pool_alloc(&g_dk.img_pool, fb_sz, fb_align);
+        if (off == UINT32_MAX) {
+            fprintf(stderr, "  [DK] out of image pool for swapchain fb %u (%ux%u)\n", i, w, h);
+            return 0;
+        }
+        g_dk.fb_off[i] = off;
+        g_dk.fb_bytes[i] = fb_sz;
+        dkImageInitialize(&g_dk.fb_imgs[i], &fb_layout, g_dk.img_pool.mem, off);
+        dkImageViewDefaults(&g_dk.fb_views[i], &g_dk.fb_imgs[i]);
+        fb_ptrs[i] = &g_dk.fb_imgs[i];
+    }
+    dkSwapchainMakerDefaults(&scm, g_dk.dev, nwin, fb_ptrs, DK_FRAMES);
+    g_dk.swapchain = dkSwapchainCreate(&scm);
+    if (!g_dk.swapchain) {
+        fprintf(stderr, "  [DK] dkSwapchainCreate failed (%ux%u)\n", w, h);
+        return 0;
+    }
+    dkSwapchainSetSwapInterval(g_dk.swapchain, g_dk.swap_interval);
+    g_dk.fb_w = w;
+    g_dk.fb_h = h;
+    return 1;
+}
+
+static void dk_reconfigure_display(int docked)
+{
+    uint32_t nw = docked ? DK_FB_DOCKED_W : DK_FB_HANDHELD_W;
+    uint32_t nh = docked ? DK_FB_DOCKED_H : DK_FB_HANDHELD_H;
+    uint32_t i;
+
+    if (g_dk.cmd_open)
+        cmdbuf_submit_flush(0);
+    if (dk_check_queue("reconfigure"))
+        dkQueueWaitIdle(g_dk.queue);
+
+    if (g_dk.swapchain) {
+        dkSwapchainDestroy(g_dk.swapchain);
+        g_dk.swapchain = NULL;
+    }
+    for (i = 0; i < DK_FRAMES; i++) {
+        if (g_dk.fb_bytes[i] > 0) {
+            dk_img_pool_free(&g_dk.img_pool, g_dk.fb_off[i], g_dk.fb_bytes[i]);
+            g_dk.fb_bytes[i] = 0;
+        }
+    }
+    for (i = 0; i < DK_IMG_DEFER_SLOTS; i++)
+        dk_img_pool_drain_slot(&g_dk.img_pool, i);
+
+    if (g_dk.scale_auto) {
+        float ns = docked ? DK_SCALE_DOCKED : DK_SCALE_HANDHELD;
+        if (ns != g_dk.scale) {
+            g_dk.scale = ns;
+            dk_surf_cache_rescale(&g_dk.surf, ns);
+            g_dk.last_surf = NULL;
+            if (g_dk.zconv_bytes > 0) {
+                dk_img_pool_free(&g_dk.img_pool, g_dk.zconv_off, g_dk.zconv_bytes);
+                g_dk.zconv_bytes = 0;
+                g_dk.zconv_w = 0;
+                g_dk.zconv_h = 0;
+                g_dk.zconv_va = 0;
+                g_dk.zconv_seq = 0;
+            }
+        }
+    }
+
+    if (!dk_create_swapchain(nw, nh)) {
+        fprintf(stderr, "  [DK] display reconfigure to %ux%u failed; falling back to 1280x720\n", nw, nh);
+        (void)dk_create_swapchain(DK_FB_HANDHELD_W, DK_FB_HANDHELD_H);
+    }
+    g_dk.docked = docked;
+    fprintf(stderr, "  [DK] display mode -> %s (%ux%u, scale=%g)\n",
+            docked ? "docked" : "handheld", g_dk.fb_w, g_dk.fb_h, g_dk.scale);
+}
+
 static int dk_init(void)
 {
     DkDeviceMaker dm;
     DkQueueMaker qm;
     DkCmdBufMaker cbm;
     DkMemBlockMaker mm;
-    DkImageLayoutMaker lm;
-    DkImageLayout fb_layout;
-    DkSwapchainMaker scm;
-    const DkImage *fb_ptrs[DK_FRAMES];
-    uint32_t fb_sz, fb_align, i;
+    uint32_t i;
     const char *e;
     char pack_path[512];
     char miss_path[512];
@@ -548,9 +697,19 @@ static int dk_init(void)
 
     g_dk.frame_id = 1;
     g_dk.vcache_tag = 1;
+    g_dk.docked = dk_query_docked();
+    g_dk.fb_w = g_dk.docked ? DK_FB_DOCKED_W : DK_FB_HANDHELD_W;
+    g_dk.fb_h = g_dk.docked ? DK_FB_DOCKED_H : DK_FB_HANDHELD_H;
 
-    /* Read runtime settings (compatible with mcdub3_env.txt & config/remix/game.h). */
-    e = getenv("RECOMP_GL_SCALE");       g_dk.scale = e ? (float)atof(e) : 1.0f;
+    /* Read runtime settings (default: 720p handheld / 1080p docked). */
+    e = getenv("RECOMP_GL_SCALE");
+    if (e && e[0] && strcmp(e, "auto") != 0) {
+        g_dk.scale_auto = 0;
+        g_dk.scale = (float)atof(e);
+    } else {
+        g_dk.scale_auto = 1;
+        g_dk.scale = g_dk.docked ? DK_SCALE_DOCKED : DK_SCALE_HANDHELD;
+    }
     if (g_dk.scale < 0.5f) g_dk.scale = 0.5f;
     if (g_dk.scale > 5.0f) g_dk.scale = 5.0f;
     e = getenv("RECOMP_GL_SMALL_SCALE"); g_dk.small_scale = (e && atof(e) > 0.0) ? (float)atof(e) : 0.0f;
@@ -574,6 +733,9 @@ static int dk_init(void)
     e = getenv("MC3_MOVIE_HD");          g_dk.movie_hd = !(e && e[0] == '0');
     e = getenv("RECOMP_GL_MOVIE_SCALE"); g_dk.movie_scale = e ? (float)atof(e) : 2.0f;
     e = getenv("RECOMP_DK_FLIP_Y");      g_dk.flip_y = (e && e[0] == '1');
+    e = getenv("RECOMP_DK_TILED_CACHE"); g_dk.tiled_cache_on = !(e && e[0] == '0');
+    e = getenv("RECOMP_DK_Z_COMPRESS");  g_dk.z_compress_on = !(e && e[0] == '0');
+    e = getenv("RECOMP_DK_SWAP_INTERVAL"); g_dk.swap_interval = (e && e[0]) ? (uint32_t)atoi(e) : 1u;
 
     /* 1. Device: OriginUpperLeft + DepthZeroToOne. */
     dkDeviceMakerDefaults(&dm);
@@ -647,7 +809,7 @@ static int dk_init(void)
         }
     }
     dk_surf_cache_init(&g_dk.surf, g_dk.dev, &g_dk.img_pool, g_dk.tex,
-                       g_dk.scale, g_dk.small_scale, g_dk.square);
+                       g_dk.scale, g_dk.small_scale, g_dk.square, g_dk.z_compress_on);
     g_dk.white_handle = dkMakeTextureHandle(dk_tex_white_desc(g_dk.tex),
                                             dk_tex_default_sampler(g_dk.tex));
     g_dk.black_cube_handle = dkMakeTextureHandle(dk_tex_black_cube_desc(g_dk.tex),
@@ -681,47 +843,18 @@ static int dk_init(void)
         return 0;
     }
 
-    /* 7. Swapchain on NWindow (triple-buffered non-compressed RGBA8_Unorm, transform=0). */
+    /* 7. Swapchain on NWindow (720p handheld / 1080p docked, transform=0). */
     {
         NWindow *nwin = nwindowGetDefault();
-        fprintf(stderr, "  [DK] nwindow initial transform=%u sticky=%u flip_y=%d\n",
+        fprintf(stderr, "  [DK] nwindow initial transform=%u sticky=%u flip_y=%d mode=%s\n",
                 nwin ? nwin->transform : 0u,
                 nwin ? nwin->sticky_transform : 0u,
-                g_dk.flip_y);
-        if (nwin) {
-            nwindowSetDimensions(nwin, DK_FB_W, DK_FB_H);
-            nwindowSetTransform(nwin, 0);
-        }
+                g_dk.flip_y, g_dk.docked ? "docked" : "handheld");
     }
-    dkImageLayoutMakerDefaults(&lm, g_dk.dev);
-    lm.type = DkImageType_2D;
-    lm.format = DkImageFormat_RGBA8_Unorm;
-    lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
-    lm.dimensions[0] = DK_FB_W;
-    lm.dimensions[1] = DK_FB_H;
-    lm.mipLevels = 1;
-    dkImageLayoutInitialize(&fb_layout, &lm);
-    fb_sz = (uint32_t)dkImageLayoutGetSize(&fb_layout);
-    fb_align = dkImageLayoutGetAlignment(&fb_layout);
-    for (i = 0; i < DK_FRAMES; i++) {
-        uint32_t off = dk_img_pool_alloc(&g_dk.img_pool, fb_sz, fb_align);
-        if (off == UINT32_MAX) {
-            fprintf(stderr, "  [DK] out of image pool for swapchain fb %u\n", i);
-            g_dk.failed = 1;
-            return 0;
-        }
-        dkImageInitialize(&g_dk.fb_imgs[i], &fb_layout, g_dk.img_pool.mem, off);
-        dkImageViewDefaults(&g_dk.fb_views[i], &g_dk.fb_imgs[i]);
-        fb_ptrs[i] = &g_dk.fb_imgs[i];
-    }
-    dkSwapchainMakerDefaults(&scm, g_dk.dev, nwindowGetDefault(), fb_ptrs, DK_FRAMES);
-    g_dk.swapchain = dkSwapchainCreate(&scm);
-    if (!g_dk.swapchain) {
-        fprintf(stderr, "  [DK] dkSwapchainCreate failed\n");
+    if (!dk_create_swapchain(g_dk.fb_w, g_dk.fb_h)) {
         g_dk.failed = 1;
         return 0;
     }
-    dkSwapchainSetSwapInterval(g_dk.swapchain, 1);
 
     /* 8. Fill-steady 1x1 ping-pong images. */
     if (g_dk.steady_on) {
@@ -745,9 +878,11 @@ static int dk_init(void)
     }
 
     g_dk.inited = 1;
-    fprintf(stderr, "  [DK] native Deko3D ready (%ux%u, scale=%g small=%g sq=%d fxaa=%d sharp=%g trim=%d rtedge=%d cube=%d)\n",
-            DK_FB_W, DK_FB_H, g_dk.scale, g_dk.small_scale, g_dk.square,
-            g_dk.fxaa_on, g_dk.sharpen, g_dk.edge_trim, g_dk.rt_edge_on, g_dk.cube_on);
+    fprintf(stderr, "  [DK] native Deko3D ready (%s %ux%u, scale=%g%s small=%g sq=%d fxaa=%d sharp=%g trim=%d rtedge=%d cube=%d tile=%d zcomp=%d swap=%u)\n",
+            g_dk.docked ? "docked" : "handheld", g_dk.fb_w, g_dk.fb_h,
+            g_dk.scale, g_dk.scale_auto ? "(auto)" : "", g_dk.small_scale, g_dk.square,
+            g_dk.fxaa_on, g_dk.sharpen, g_dk.edge_trim, g_dk.rt_edge_on, g_dk.cube_on,
+            g_dk.tiled_cache_on, g_dk.z_compress_on, g_dk.swap_interval);
     return 1;
 }
 
@@ -893,6 +1028,12 @@ static uint32_t zconv_pass(const DkSurf *zs, int abgr)
     }
 
     sync_gpu_caches(0);
+    if (g_dk.z_compress_on) {
+        /* Decompress Maxwell Z24S8 tiles before sampling depth via the texture unit. */
+        dkCmdBufBindRenderTargets(g_dk.cb, NULL, 0, &zs->depth_view);
+        dkCmdBufResolveDepthValues(g_dk.cb);
+        g_dk.pending_render = 1;
+    }
     emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
     cv = &g_dk.zconv_view;
     dkCmdBufBindRenderTargets(g_dk.cb, &cv, 1, NULL);
@@ -1321,10 +1462,14 @@ static void dk_surface_scissor(const uint32_t *r, const DkSurf *s, DkScissor *sc
         sc->x = 0; sc->y = 0; sc->width = s->pw; sc->height = s->ph;
         return;
     }
-    sc->x = to_stored(x0, s->pw, s->w);
-    sc->y = to_stored(y0, s->ph, s->h);
-    sc->width = to_stored(x1, s->pw, s->w) - sc->x;
-    sc->height = to_stored(y1, s->ph, s->h) - sc->y;
+    sc->x = to_stored_ceil(x0, s->pw, s->w);
+    sc->y = to_stored_ceil(y0, s->ph, s->h);
+    {
+        uint32_t px1 = to_stored_ceil(x1, s->pw, s->w);
+        uint32_t py1 = to_stored_ceil(y1, s->ph, s->h);
+        sc->width = px1 > sc->x ? px1 - sc->x : 1u;
+        sc->height = py1 > sc->y ? py1 - sc->y : 1u;
+    }
     if (sc->x >= s->pw) sc->x = 0;
     if (sc->y >= s->ph) sc->y = 0;
     if (sc->width == 0 || sc->x + sc->width > s->pw) sc->width = s->pw - sc->x;
@@ -1380,10 +1525,19 @@ static void dk_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         if (x1 > cs->w) x1 = cs->w;
         if (y1 > cs->h) y1 = cs->h;
         if (x1 > x0 && y1 > y0 && (x1 - x0 < cs->w || y1 - y0 < cs->h)) {
-            uint32_t px0 = to_stored(x0, cs->pw, cs->w);
-            uint32_t py0 = to_stored(y0, cs->ph, cs->h);
-            uint32_t px1 = to_stored(x1, cs->pw, cs->w);
-            uint32_t py1 = to_stored(y1, cs->ph, cs->h);
+            uint32_t px0 = to_stored_ceil(x0, cs->pw, cs->w);
+            uint32_t py0 = to_stored_ceil(y0, cs->ph, cs->h);
+            uint32_t px1 = to_stored_ceil(x1, cs->pw, cs->w);
+            uint32_t py1 = to_stored_ceil(y1, cs->ph, cs->h);
+            /* Alpha-only sub-rect clears (e.g. MC3 minimap circular mask clear):
+             * guard against 1-ULP Maxwell edge tie-breaking on real Tegra X1
+             * without touching RGB or depth. */
+            if ((flags & 0xF0u) == 0x80u && !(flags & 0x3u)) {
+                if (px0 > 0) px0--;
+                if (py0 > 0) py0--;
+                if (px1 < cs->pw) px1++;
+                if (py1 < cs->ph) py1++;
+            }
             if (px1 > px0 && py1 > py0 && px0 < cs->pw && py0 < cs->ph) {
                 sc.x = px0;
                 sc.y = py0;
@@ -1659,7 +1813,14 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     {
         const uint32_t *r = b->regs;
         uint32_t ctl = r[0x1E60 / 4];
+        /* Choose fast Early-Z FS (no KIL/discard, early_fragment_tests enabled)
+         * whenever alpha test is off/ALWAYS and signed-blend is inactive. */
+        int need_at = ((r[0x300 / 4] != 0 && r[0x33C / 4] != 0x207u) ||
+                       (g_dk.sgn_on && r[0x304 / 4] != 0 &&
+                        (r[0x350 / 4] == 0xF005u || r[0x350 / 4] == 0xF006u) &&
+                        r[0x344 / 4] == 1u && r[0x348 / 4] == 1u)) ? 1 : 0;
         int same_fs = g_dk.last_fs_valid &&
+                      g_dk.last_fs_need_at == need_at &&
                       g_dk.last_fs_pk.control == ctl &&
                       g_dk.last_fs_pk.final0 == r[0x288 / 4] &&
                       g_dk.last_fs_pk.final1 == r[0x28C / 4] &&
@@ -1684,12 +1845,16 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         } else {
             uint32_t fslot;
             build_psh_key(r, &pk);
-            fslot = fast_psh_hash(&pk) & (DK_FS_CACHE_SZ - 1u);
-            if (g_dk.fs_cache[fslot].valid && memcmp(&g_dk.fs_cache[fslot].pk, &pk, sizeof(pk)) == 0) {
+            fslot = (fast_psh_hash(&pk) ^ ((uint32_t)need_at * 0x9E3779B9u)) & (DK_FS_CACHE_SZ - 1u);
+            if (g_dk.fs_cache[fslot].valid && g_dk.fs_cache[fslot].need_at == (uint8_t)need_at &&
+                memcmp(&g_dk.fs_cache[fslot].pk, &pk, sizeof(pk)) == 0) {
                 fs = g_dk.fs_cache[fslot].sh;
             } else {
-                uint64_t fs_key = dk_game_fs_key(&pk, sizeof(pk));
+                uint64_t fs_key = need_at ? dk_game_fs_atest_key(&pk, sizeof(pk))
+                                          : dk_game_fs_key(&pk, sizeof(pk));
                 fs = dk_shader_get(g_dk.sh, fs_key, DK_STAGE_FRAGMENT);
+                if (!fs && need_at)
+                    fs = dk_shader_get(g_dk.sh, dk_game_fs_key(&pk, sizeof(pk)), DK_STAGE_FRAGMENT);
                 if (!fs) {
                     DkProgRec rec;
                     memset(&rec, 0, sizeof(rec));
@@ -1706,16 +1871,22 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
                 }
                 if (fs) {
                     g_dk.fs_cache[fslot].valid = 1;
+                    g_dk.fs_cache[fslot].need_at = (uint8_t)need_at;
                     g_dk.fs_cache[fslot].pk = pk;
                     g_dk.fs_cache[fslot].sh = fs;
                 }
             }
             if (fs) {
                 g_dk.last_fs_valid = 1;
+                g_dk.last_fs_need_at = need_at;
                 g_dk.last_fs_pk = pk;
                 g_dk.last_fs_sh = fs;
             }
         }
+        if (need_at)
+            g_dk.stat_at_draws++;
+        else
+            g_dk.stat_ez_draws++;
     }
     if (!vs || !fs)
         return;
@@ -2112,6 +2283,8 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     if (cs->w >= 640u && cs->h >= 400u)
         g_dk.last_surf = cs;
     g_dk.stat_draws++;
+    if (++g_dk.sub_draws >= DK_MIDFRAME_DRAWS)
+        cmdbuf_flush_midframe();
     if (g_dk.perf_on) {
         t7 = armGetSystemTick();
         g_dk.prof_draw += t7 - t6;
@@ -2207,9 +2380,6 @@ static void dk_flip(void)
     if (g_dk.pending_render)
         emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
     dkCmdBufBindRenderTargets(g_dk.cb, &fbv, 1, NULL);
-    sc.x = 0; sc.y = 0; sc.width = DK_FB_W; sc.height = DK_FB_H;
-    dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
-    dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
 
     if (g_dk.last_surf && (fxaa_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PRESENT_FXAA, DK_STAGE_FRAGMENT)) != NULL) {
         DkSurf *s = g_dk.last_surf;
@@ -2221,13 +2391,13 @@ static void dk_flip(void)
         int held43 = 0, do_fill = 0;
         float full[4], crop[4], band[2];
 
-        nv2a_present_rect((float)vw, (float)s->h, (int)DK_FB_W, (int)DK_FB_H, rect);
+        nv2a_present_rect((float)vw, (float)s->h, (int)g_dk.fb_w, (int)g_dk.fb_h, rect);
         if (rect[0] < 0) rect[0] = 0;
         if (rect[1] < 0) rect[1] = 0;
-        if (rect[2] < 1) rect[2] = (int)DK_FB_W;
-        if (rect[3] < 1) rect[3] = (int)DK_FB_H;
-        if ((uint32_t)rect[0] + (uint32_t)rect[2] > DK_FB_W) rect[2] = (int)(DK_FB_W - (uint32_t)rect[0]);
-        if ((uint32_t)rect[1] + (uint32_t)rect[3] > DK_FB_H) rect[3] = (int)(DK_FB_H - (uint32_t)rect[1]);
+        if (rect[2] < 1) rect[2] = (int)g_dk.fb_w;
+        if (rect[3] < 1) rect[3] = (int)g_dk.fb_h;
+        if ((uint32_t)rect[0] + (uint32_t)rect[2] > g_dk.fb_w) rect[2] = (int)(g_dk.fb_w - (uint32_t)rect[0]);
+        if ((uint32_t)rect[1] + (uint32_t)rect[3] > g_dk.fb_h) rect[3] = (int)(g_dk.fb_h - (uint32_t)rect[1]);
 
         /* Held 4:3 (boot movies): center 640 columns in a 4:3 box (matching nv2a_gl.c). */
         if (g_dk.fill_hold > 0 && xbox_video_widescreen() && s->aa_sx <= 1u &&
@@ -2238,6 +2408,15 @@ static void dk_flip(void)
                 rect[2] = nw;
             }
             held43 = 1;
+        }
+
+        /* Skip 8 MiB swapchain clear when present covers every pixel (16:9 gameplay). */
+        if (rect[0] > 0 || rect[1] > 0 || (uint32_t)rect[2] < g_dk.fb_w || (uint32_t)rect[3] < g_dk.fb_h) {
+            sc.x = 0; sc.y = 0; sc.width = g_dk.fb_w; sc.height = g_dk.fb_h;
+            dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
+            dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        } else {
+            dkCmdBufDiscardColor(g_dk.cb, 0);
         }
 
         full[0] = 0.0f;
@@ -2312,11 +2491,16 @@ static void dk_flip(void)
                                         dk_tex_default_sampler(g_dk.tex));
             draw_fullscreen_rect(fxaa_fs, rect[0], rect[1], (uint32_t)rect[2], (uint32_t)rect[3], &u, hs, 2);
         }
-    } else if ((ph_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PLACEHOLDER, DK_STAGE_FRAGMENT)) != NULL) {
-        DkFixedUniforms u;
-        memset(&u, 0, sizeof(u));
-        u.p0[0] = 0.05f; u.p0[1] = 0.05f; u.p0[2] = 0.08f; u.p0[3] = 1.0f;
-        draw_fullscreen_pass(ph_fs, DK_FB_W, DK_FB_H, &u, NULL, 0);
+    } else {
+        sc.x = 0; sc.y = 0; sc.width = g_dk.fb_w; sc.height = g_dk.fb_h;
+        dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
+        dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        if ((ph_fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_PLACEHOLDER, DK_STAGE_FRAGMENT)) != NULL) {
+            DkFixedUniforms u;
+            memset(&u, 0, sizeof(u));
+            u.p0[0] = 0.05f; u.p0[1] = 0.05f; u.p0[2] = 0.08f; u.p0[3] = 1.0f;
+            draw_fullscreen_pass(ph_fs, g_dk.fb_w, g_dk.fb_h, &u, NULL, 0);
+        }
     }
 
     if (g_dk.cmd_used[g_dk.slot] > g_dk.stat_cmd_peak)
@@ -2325,7 +2509,7 @@ static void dk_flip(void)
     if (dk_check_queue("present"))
         dkQueuePresentImage(g_dk.queue, g_dk.swapchain, img_slot);
 
-    saltynx_heartbeat(DK_FB_W, DK_FB_H);
+    saltynx_heartbeat(g_dk.fb_w, g_dk.fb_h);
     g_dk.slot = (g_dk.slot + 1u) % DK_FRAMES;
     g_dk.frame_id++;
     __atomic_add_fetch(&g_dk.stat_frames, 1, __ATOMIC_RELAXED);
@@ -2350,13 +2534,27 @@ static void dk_flip(void)
             snx_hist_pos = (snx_hist_pos + 1) % 10;
             if (snx_hist_n < 10) snx_hist_n++;
             for (k = 0; k < snx_hist_n; k++) sum += snx_hist[k];
-            saltynx_update(fps, sum / (double)snx_hist_n, DK_FB_W, DK_FB_H, (uint64_t)g_dk.frame_id);
+            saltynx_update(fps, sum / (double)snx_hist_n, g_dk.fb_w, g_dk.fb_h, (uint64_t)g_dk.frame_id);
             snx_last_tick = now;
             snx_last_frame = g_dk.frame_id;
         }
     }
+
+    /* Detect handheld <-> docked transitions (or ReverseNX-RT toggle) cleanly
+     * between frames so the very next frame allocates at the new resolution. */
+    {
+        int want_docked = dk_query_docked();
+        if (want_docked != g_dk.docked)
+            dk_reconfigure_display(want_docked);
+    }
     if (g_dk.perf_on)
         g_dk.prof_flip += armGetSystemTick() - t0;
+}
+
+static void dk_flush(void)
+{
+    if (g_dk.inited && g_dk.cmd_open)
+        cmdbuf_flush_midframe();
 }
 
 static void dk_prepare(void)
@@ -2372,6 +2570,7 @@ static const Nv2aBackend s_backend_dk = {
     NV2A_BACKEND_RAW_DIRECT | NV2A_BACKEND_NO_CULL | NV2A_BACKEND_NO_TRIVIAL_IDX,
     dk_prepare,
     dk_blit,
+    dk_flush,
 };
 
 /* ── Public API (mirrors nv2a_gl.h) ────────────────────────────────── */
@@ -2422,9 +2621,11 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     dk_tex_take_stats(g_dk.tex, &tx_st, &tx_fast, &tx_hs, &tx_hf, &tx_up);
     nv2a_pb_prof_stats(dframes, pb_buf, sizeof(pb_buf));
     snprintf(out, n,
-             "DK %.1f/s dr=%u cl=%u bl=%u up=%uK/%uK cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
+             "DK %.1f/s %ux%u dr=%u(ez=%u at=%u sub=%u) cl=%u bl=%u up=%uK/%uK cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
              secs > 0.0 ? (double)dframes / secs : 0.0,
-             g_dk.stat_draws, g_dk.stat_clears, g_dk.stat_blits,
+             g_dk.fb_w, g_dk.fb_h,
+             g_dk.stat_draws, g_dk.stat_ez_draws, g_dk.stat_at_draws, g_dk.stat_submits,
+             g_dk.stat_clears, g_dk.stat_blits,
              g_dk.stat_up_peak >> 10, g_dk.upload.slot_size >> 10,
              g_dk.stat_cmd_peak >> 10,
              g_dk.stat_vsc_hits, g_dk.stat_vsc_miss,
@@ -2433,6 +2634,9 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
              ms_tot, ms_sf, ms_tx, ms_sh, ms_vx, ms_ub, ms_st, ms_dr, ms_cl, ms_fl,
              tx_st, tx_fast, tx_hs, tx_hf, tx_up, pb_buf);
     g_dk.stat_draws = 0;
+    g_dk.stat_ez_draws = 0;
+    g_dk.stat_at_draws = 0;
+    g_dk.stat_submits = 0;
     g_dk.stat_clears = 0;
     g_dk.stat_blits = 0;
     g_dk.stat_sgn_draws = 0;

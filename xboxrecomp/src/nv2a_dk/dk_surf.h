@@ -43,6 +43,7 @@ typedef struct {
     float       scale;
     float       small_scale;
     int         square;
+    int         z_compress;
     uint32_t    seq;
     uint64_t    color_bloom;
     uint64_t    depth_bloom;
@@ -51,7 +52,9 @@ typedef struct {
 } DkSurfCache;
 
 void    dk_surf_cache_init(DkSurfCache *sc, DkDevice dev, DkImgPool *img_pool,
-                           DkTexCache *tex_cache, float scale, float small_scale, int square);
+                           DkTexCache *tex_cache, float scale, float small_scale,
+                           int square, int z_compress);
+void    dk_surf_cache_rescale(DkSurfCache *sc, float new_scale);
 DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_va,
                           uint32_t frame_id, int *out_fresh);
 DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va,

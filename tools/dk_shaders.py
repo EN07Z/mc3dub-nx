@@ -172,6 +172,7 @@ void main() {
     "fixed:fs_present_fxaa": (
         "frag",
         """#version 460
+layout(early_fragment_tests) in;
 layout(location = 0) in vec2 vUV;
 layout(binding = 0) uniform sampler2D u_tex;
 layout(binding = 1) uniform sampler2D u_state;
@@ -212,16 +213,15 @@ void main() {
     if (!do_fxaa) {
         oColor = vec4(cM, 1.0);
     } else {
-        float m = L(cM);
-        float n = LA(uv + vec2(0.0, -r.y)), s = LA(uv + vec2(0.0, r.y));
-        float e = LA(uv + vec2(r.x, 0.0)), w = LA(uv + vec2(-r.x, 0.0));
+        /* Fetch 4 cardinal neighbors ONCE and reuse for both FXAA luminance and CAS sharpen. */
+        vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
+        vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
+        float m = L(cM), n = L(cn), s = L(cs), e = L(ce), w = L(cw);
         float lo = min(m, min(min(n, s), min(e, w)));
         float hi = max(m, max(max(n, s), max(e, w)));
         float range = hi - lo;
         if (range < max(0.0312, hi * 0.125)) {
             if (sharp > 0.0) {
-                vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
-                vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
                 vec3 mn = min(cM, min(min(cn, cs), min(ce, cw)));
                 vec3 mx = max(cM, max(max(cn, cs), max(ce, cw)));
                 vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));

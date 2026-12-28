@@ -5382,6 +5382,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     case NV097_FLIP_STALL: {
         uint64_t tf0 = pbp_now(), tf1, tf2;
+        /* Kick any recorded GPU commands before blocking on vblank so the GPU
+         * renders the scene concurrently with the wait instead of sitting idle. */
+        if (s_backend && s_backend->flush)
+            s_backend->flush();
         if (InterlockedCompareExchange(&s_flip_hooked, 0, 0)) {
             /* PGRAPH holds here while the buffer it is about to draw into is
              * the one being read (read == write), until the driver retires a

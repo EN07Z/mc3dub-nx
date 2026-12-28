@@ -686,21 +686,33 @@ void xbox_gil_stat_take(uint32_t tid, const char *label, int is_main, int waited
                         uint32_t blocker, const char *blocker_label, long long wait_us);
 const char *xbox_gil_my_label(void);
 static const char *volatile s_gil_holder_label;
+static int s_gil_perf = -1;
+
+static inline int gil_perf_on(void)
+{
+    if (s_gil_perf < 0)
+        s_gil_perf = (getenv("MC3_PERF") != NULL);
+    return s_gil_perf;
+}
 
 static void gil_lock(void)
 {
     uint64_t me;
+    int perf = gil_perf_on();
     int eager = gil_eager(), prio = eager ? gil_prio_now() : 0, counted = 0, waited, ahead;
-    DWORD blocker;
-    const char *blocker_label;
+    DWORD blocker = 0;
+    const char *blocker_label = NULL;
     LARGE_INTEGER t0, t1, f;
-    QueryPerformanceCounter(&t0);
+    if (perf)
+        QueryPerformanceCounter(&t0);
     EnterCriticalSection(&s_gil_cs);
     me = s_gil_next++;
     waited = me != s_gil_serving;
     ahead = (int)(me - s_gil_serving);
-    blocker = s_gil_holder_tid;
-    blocker_label = s_gil_holder_label;
+    if (perf) {
+        blocker = s_gil_holder_tid;
+        blocker_label = s_gil_holder_label;
+    }
     if (me != s_gil_serving && eager) {
         s_gil_waiting[prio]++;
         counted = 1;
@@ -735,22 +747,18 @@ static void gil_lock(void)
     LeaveCriticalSection(&s_gil_cs);
     s_gil_holder_esp = (uint32_t *)&g_esp;
     s_gil_holder_tid = GetCurrentThreadId();
-    s_gil_holder_label = xbox_gil_my_label();
-    {
+    if (perf) {
         int64_t us;
+        s_gil_holder_label = xbox_gil_my_label();
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&f);
         us = (int64_t)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
         if (t_gil_main) {
             InterlockedExchangeAdd(&s_gil_main_wait_us, (LONG)us);
             if (us > 50000) {
-                /* A dropped frame's worth: who had the lock when the main
-                 * thread asked (with MC3_PERF; at most 20 lines a run). */
-                static int perf = -1, lines;
+                static int lines;
                 InterlockedIncrement(&s_gil_main_long);
-                if (perf < 0)
-                    perf = getenv("MC3_PERF") != NULL;
-                if (perf && lines++ < 20)
+                if (lines++ < 20)
                     fprintf(stderr, "[gil] main thread waited %lld ms for the guest lock: held by"
                             " thread %u (%s), %d in line before it\n", (long long)(us / 1000),
                             (unsigned)blocker, blocker_label ? blocker_label : "?", ahead - 1);
@@ -786,7 +794,8 @@ static void gil_unlock(void)
     s_gil_holder_tid = 0;
     EnterCriticalSection(&s_gil_cs);
     s_gil_serving++;
-    WakeAllConditionVariable(&s_gil_cv);
+    if (s_gil_next != s_gil_serving)
+        WakeAllConditionVariable(&s_gil_cv);
     LeaveCriticalSection(&s_gil_cs);
 }
 
@@ -10475,7 +10484,7 @@ static void kernel_thunk_dispatch(void)
     LARGE_INTEGER t0, t1, f;
     uint32_t ret, ord;
     int slot = g_kernel_dispatch_slot;
-    if (!t_gil_main || slot < 0 || slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
+    if (!t_gil_main || !gil_perf_on() || slot < 0 || slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
         kernel_thunk_dispatch_inner();
         return;
     }

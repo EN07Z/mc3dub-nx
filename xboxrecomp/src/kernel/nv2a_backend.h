@@ -189,6 +189,9 @@ typedef struct {
      * MC3's loading screen copies the frame just shown into the next back
      * buffer and draws only the spinner's new segment on it (2026-10-24). */
     void (*blit)(const Nv2aBlit *b);
+    /* Optional: flush pending GPU work before FLIP_STALL waits for vblank, so
+     * the GPU renders the 3D scene concurrently during the vblank wait. */
+    void (*flush)(void);
 } Nv2aBackend;
 
 /* Run the registered back end's prepare() once; 0 while none is registered

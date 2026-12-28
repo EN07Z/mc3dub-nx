@@ -81,10 +81,18 @@ static inline uint64_t dk_game_vs_vp_key(const uint32_t (*prog)[4],
     return h;
 }
 
-/* Game fragment shader key: FNV-1a of "game:fs:" + raw Nv2aPshKey bytes. */
+/* Game fragment shader keys:
+ *   dk_game_fs_key:       fast Early-Z variant (no alpha-test discard / no signed-blend)
+ *   dk_game_fs_atest_key: full variant with alpha-test discard and signed-blend */
 static inline uint64_t dk_game_fs_key(const void *psh_key, size_t psh_key_size)
 {
     uint64_t h = dk_fnv1a64(DK_FNV64_BASIS, "game:fs:", 8);
+    return dk_fnv1a64(h, psh_key, psh_key_size);
+}
+
+static inline uint64_t dk_game_fs_atest_key(const void *psh_key, size_t psh_key_size)
+{
+    uint64_t h = dk_fnv1a64(DK_FNV64_BASIS, "game:fs:at:", 11);
     return dk_fnv1a64(h, psh_key, psh_key_size);
 }
 

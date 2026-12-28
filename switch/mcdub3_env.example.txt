@@ -14,10 +14,11 @@
 # Picture
 # ============================================================================
 
-# Rendering resolution as a multiple of the Xbox's 720x480 (0.5 .. 5).
-# 1.5 gives 1280x720, the sweet spot for a 720p screen. Higher looks sharper
-# but costs frame rate on the Switch.
-#RECOMP_GL_SCALE=1
+# Rendering resolution as a multiple of the Xbox's 720x480 (0.5 .. 5), or
+# "auto" (default on Switch Deko3D: 1.5 = 1280x720 in handheld mode,
+# 2.25 = 1920x1080 in docked mode, with live dock/undock & ReverseNX-RT
+# switching). Set a fixed number (e.g. 1.0, 1.5, 2.25) to override.
+#RECOMP_GL_SCALE=auto
 
 # Tell the game the TV is widescreen: it then renders 16:9 itself.
 #RECOMP_WIDESCREEN=1
@@ -158,6 +159,30 @@
 
 # Audio thread above the system priority (0 = leave it at 59).
 #RECOMP_NX_AUDIO_PRIO=1
+
+# ============================================================================
+# Native Deko3D (Switch)
+# ============================================================================
+
+# SaltyNX overlay compatibility (Status Monitor Overlay FPS+RES & ReverseNX-RT).
+#RECOMP_SALTYNX=1
+
+# Maxwell on-chip Tiled Cache (cuts DRAM bandwidth on Tegra X1).
+#RECOMP_DK_TILED_CACHE=1
+
+# Hardware Z24S8 depth buffer compression with explicit depth resolve before
+# motion-blur depth sampling (zconv). Set to 0 for troubleshooting only.
+#RECOMP_DK_Z_COMPRESS=1
+
+# Swapchain present interval (1 = 60 Hz vsync, 0 = unlocked / tear on miss).
+#RECOMP_DK_SWAP_INTERVAL=1
+
+# Emergency vertical flip toggle if display appears inverted on specific setups.
+#RECOMP_DK_FLIP_Y=0
+
+# CPU bounding-box frustum culling (default 0 on Deko3D; GPU hardware clipping
+# is faster than CPU vertex scanning).
+#RECOMP_CULL=0
 
 # ============================================================================
 # Fixes that can be turned off (for comparison when testing)

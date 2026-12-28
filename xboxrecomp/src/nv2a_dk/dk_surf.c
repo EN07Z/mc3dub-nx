@@ -36,15 +36,40 @@ static void rebuild_blooms(DkSurfCache *sc)
 }
 
 void dk_surf_cache_init(DkSurfCache *sc, DkDevice dev, DkImgPool *img_pool,
-                        DkTexCache *tex_cache, float scale, float small_scale, int square)
+                        DkTexCache *tex_cache, float scale, float small_scale,
+                        int square, int z_compress)
 {
     memset(sc, 0, sizeof(*sc));
     sc->dev = dev;
     sc->img_pool = img_pool;
     sc->tex_cache = tex_cache;
     sc->scale = (scale >= 0.5f && scale <= 5.0f) ? scale : 1.0f;
-    sc->small_scale = (small_scale > 0.0f && small_scale < sc->scale) ? small_scale : 0.0f;
+    sc->small_scale = (small_scale > 0.0f) ? small_scale : 0.0f;
     sc->square = square;
+    sc->z_compress = z_compress;
+}
+
+/* Called only after dkQueueWaitIdle() on handheld<->docked mode changes:
+ * releases all cached RT backing images immediately (preserving descriptor IDs)
+ * so they are recreated cleanly at the new physical resolution. */
+void dk_surf_cache_rescale(DkSurfCache *sc, float new_scale)
+{
+    uint32_t i;
+    if (!sc)
+        return;
+    sc->scale = (new_scale >= 0.5f && new_scale <= 5.0f) ? new_scale : 1.0f;
+    for (i = 0; i < sc->count; i++) {
+        DkSurf *s = &sc->surfs[i];
+        uint32_t keep_desc = s->desc_id;
+        uint32_t keep_zdesc = s->z_desc_id;
+        if (s->img_bytes > 0)
+            dk_img_pool_free(sc->img_pool, s->img_off, s->img_bytes);
+        memset(s, 0, sizeof(*s));
+        s->desc_id = keep_desc;
+        s->z_desc_id = keep_zdesc;
+    }
+    sc->color_bloom = 0;
+    sc->depth_bloom = 0;
 }
 
 static void calc_phys(const DkSurfCache *sc, uint32_t w, uint32_t h, uint32_t aa_sx,
@@ -154,6 +179,17 @@ DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_
 
     calc_phys(sc, w, h, aa_sx, &pw, &ph);
 
+    if (!sf) {
+        for (i = 0; i < sc->count; i++) {
+            if (sc->surfs[i].alloc_pw == 0 && !sc->surfs[i].is_depth) {
+                sf = &sc->surfs[i];
+                sf->va = color_va;
+                if (!sf->desc_id)
+                    sf->desc_id = dk_tex_alloc_desc(sc->tex_cache);
+                break;
+            }
+        }
+    }
     if (!sf) {
         if (sc->count >= DK_MAX_SURFS) {
             uint32_t oldest = 0, j;
@@ -265,7 +301,16 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va,
         }
     }
 
-    if (sc->count >= DK_MAX_SURFS) {
+    for (i = 0; i < sc->count; i++) {
+        if (sc->surfs[i].alloc_pw == 0 && sc->surfs[i].is_depth) {
+            sf = &sc->surfs[i];
+            sf->va = zeta_va;
+            if (!sf->z_desc_id)
+                sf->z_desc_id = dk_tex_alloc_desc(sc->tex_cache);
+            break;
+        }
+    }
+    if (!sf && sc->count >= DK_MAX_SURFS) {
         uint32_t oldest = 0, j;
         for (j = 1; j < sc->count; j++) {
             if (sc->surfs[j].last_used < sc->surfs[oldest].last_used)
@@ -286,7 +331,7 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va,
         sf->va = zeta_va;
         sf->is_depth = 1;
         evicted = 1;
-    } else {
+    } else if (!sf) {
         sf = &sc->surfs[sc->count++];
         memset(sf, 0, sizeof(*sf));
         sf->va = zeta_va;
@@ -294,12 +339,12 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va,
         sf->z_desc_id = dk_tex_alloc_desc(sc->tex_cache);
     }
 
-    /* Omit HwCompression on Z24S8 so the texture unit can sample depth directly
-     * in zconv_pass on real Tegra X1 hardware without depth decompression hazards. */
+    /* Enable Z24S8 hardware compression for Maxwell ZBC fast-clears & 4x lower
+     * depth bandwidth; zconv_pass calls dkCmdBufResolveDepthValues() before sampling. */
     dkImageLayoutMakerDefaults(&lm, sc->dev);
     lm.type = DkImageType_2D;
     lm.format = DkImageFormat_Z24S8;
-    lm.flags = DkImageFlags_UsageRender;
+    lm.flags = DkImageFlags_UsageRender | (sc->z_compress ? DkImageFlags_HwCompression : 0u);
     lm.dimensions[0] = pw;
     lm.dimensions[1] = ph;
     lm.mipLevels = 1;
