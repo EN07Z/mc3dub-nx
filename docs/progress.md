@@ -17,4 +17,28 @@
 - Confirmed `switch-sdl2`'s `sdl2.pc` pulls `-lEGL -lglapi -ldrm_nouveau`; will strip those from `SDL2::SDL2` when `MC3_DEKO3D=ON` and supply `switch_egl_stubs.c`.
 
 ### Step 2: Offline Shader Pipeline & `nv2a_dk` Backend
-- Writing `docs/mc3dub-notes.md`, `dk_pack.h`, `nv2a_dk.h`, `switch_egl_stubs.c`.
+- Implemented `dk_pack.h`, `nv2a_dk.h`, `switch_egl_stubs.c`, `dk_shader.{h,c}`, `dk_state.{h,c}`, `dk_tex.{h,c}`, `dk_surf.{h,c}`, `nv2a_dk.c`, `CMakeLists.txt`.
+- Implemented `tools/dk_emit.c` and `tools/dk_shaders.py`; fixed `gl_VertexIndex` -> `gl_VertexID` for `uam` 1.1.0 and `DkVsUniforms` 512-byte padding.
+- Smoke-tested fixed + FFP + vertex-program + cubemap GLSL -> DKSH compilation with `uam.exe` (0 failures).
+
+### Step 3: Lift, Build & Link Audit
+- Extracted Remix EUR ISO to `C:\Users\Aykhan\Documents\recomps\mc3dub\game-remix-eur` (4.6 GB, 908 files, outside repo).
+- `make lift GAME=remix EDITION=eur` succeeded in 4m47s (89 files, 157 MB, 1 edition variant `usa=1`).
+- Wired `MC3_DEKO3D` (default ON on Switch) into `CMakeLists.txt`, `xboxrecomp/CMakeLists.txt`, `src/main.c`, and `switch/build.sh` (GL=1 kept temporarily for comparison).
+- Added `switch/toolchain_win.cmake` and `switch/dkp_pkg_config.cmd` so MSYS2 CLANG64 CMake builds cleanly against `C:\devkitPro` without downloads or modifying `C:\devkitPro`.
+- Built `mcdub3remix-nx-eur.nro` (46.3 MB) cleanly.
+- Audited ELF and `build.ninja`: **zero** Mesa / EGL / GL / `drm_nouveau` / `nv2a_gl_install` / `nv2a_vk_install` symbols or libs linked; `dkDeviceCreate`, `dkQueueCreate`, `dkSwapchainCreate`, `dkShaderInitialize`, `nv2a_dk_install` linked from `libdeko3d.a`.
+
+### Step 4: Ryujinx Validation (2 runs, 45s each)
+- **Run 1** (11 fixed-pass DKSH modules): booted cleanly, initialized Deko3D (`1280x720`, `Z24S8`), played `rockstar.bik` / `sdlogo.bik` / `mc3intro.bik`, logged 3 missing game shaders and saved `progcache_missing.bin` (7,020 bytes = 3 NVPC records).
+- Compiled captured `progcache_missing.bin` via `tools/dk_shaders.py` -> **15/15 DKSH modules** (31,488 bytes, 0 failures).
+- Fixed delta frame-rate calculation in `nv2a_dk_prof_stats()` and hooked `g_mv.out_desc` movie-upscale binding in `dk_draw_raw()` with barrier.
+- **Run 2** (15-module `mc3dub.dkpk`): **0 missing shaders** (`miss=0`, `sh=8/15`, `code=18K/16383K`), 0 `[DK-DBG]` errors, `rockstar.bik` (209 frames), `sdlogo.bik` (239 frames, 0 ms drop / 0 ms insert / 0 underruns), `mc3intro.bik`, steady 30.0 fps in Ryujinx (not a console speed comparison).
+
+### Next Steps
+- Extended playthrough (menus, flythrough, garage, races, rain, career loading, headlights) to capture all game `ProgRec`s into `progcache_missing.bin` and rebuild `mc3dub.dkpk`.
+- Build GL comparison NRO (`GL=1`) and diff boot/movie/menu/race/headlight frames side-by-side via RenderDoc (`tools/rdc_run.ps1`).
+- Complete remaining `nv2a_dk` parity items: mipmap chain generation, `hd_pack` background upload hook, `RECOMP_GL_UI_SCALE` pass invocation, `RECOMP_GL_THREAD` async queue, `RECOMP_GL_DUMP` / F12 frame dumps, cube-map face uploads, `dk_surf` surface reuse/eviction, and eliminate early `return;` in `fs_present_fxaa` to silence Ryujinx's `Shader instruction Pret is not implemented` warning.
+- Remove `MC3_VULKAN` from Switch build options once Deko3D parity is signed off.
+- Package NRO + `shaders/mc3dub.dkpk` + `renut.toml`-style settings file + test notes (+ web installer once gameplay is validated) and measure real console FPS with `MC3_PERF`.
+

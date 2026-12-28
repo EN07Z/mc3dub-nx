@@ -71,10 +71,14 @@ mc3_app_env
 APP_NAME=$(mc3_app_var NAME "$EDITION")
 ICON=$(mc3_switch_icon "$EDITION")
 echo "  $APP_NAME $APP_VERSION ($EDITION), icon: $([ -n "$ICON" ] && echo "${ICON#$MC3_REPO/}" || echo none)"
+TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"
+if [ "$MC3_HOST" = windows ] && [ ! -x /usr/bin/cmake ]; then
+    TOOLCHAIN_FILE="$MC3_REPO/switch/toolchain_win.cmake"
+fi
 cmake -S "$MC3_REPO" -B "$BUILD" -G Ninja \
     -DMC3_SWITCH_TITLE="$APP_NAME" -DMC3_SWITCH_AUTHOR="$APP_AUTHOR" \
     -DMC3_SWITCH_VERSION="$APP_VERSION" -DMC3_SWITCH_ICON="${ICON:-}" \
-    -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
     -DCMAKE_BUILD_TYPE=Release \
     -DXBOXRECOMP_DIR="$XBOXRECOMP_DIR" -DMC3_GEN_DIR="$MC3_GEN_DIR" \
     -DMC3_APP="$MC3_APP" -DMC3_SD_DIR="$MC3_SD_DIR" \

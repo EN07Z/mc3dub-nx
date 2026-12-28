@@ -613,6 +613,7 @@ static void movie_gpu_update(void)
         hs[2] = dkMakeTextureHandle(g_mv.desc_v, s_lin);
     }
     draw_fullscreen_pass(fs, (uint32_t)u.p3[0], (uint32_t)u.p3[1], &u, hs, 3);
+    dkCmdBufBarrier(g_dk.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
 }
 
 /* ── Nv2aBackend callbacks ─────────────────────────────────────────── */
@@ -807,6 +808,12 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         uint32_t tva = b->tex_va[i];
         tscale[i][0] = 1.0f;
         tscale[i][1] = 1.0f;
+        if (g_dk.movie_hd && tva && nv2a_dk_movie_shown(tva)) {
+            tex_h[i] = dkMakeTextureHandle(g_mv.out_desc, dk_tex_default_sampler(g_dk.tex));
+            tscale[i][0] = 1.0f / (float)g_mv.w;
+            tscale[i][1] = 1.0f / (float)g_mv.h;
+            continue;
+        }
         if (g_dk.ztex_on && tva) {
             DkSurf *zsrc = dk_surf_find_by_va(&g_dk.surf, tva);
             if (zsrc && zsrc->is_depth) {
@@ -1157,13 +1164,17 @@ void nv2a_dk_queue_stats(double secs, int *dk_idle_pct, int *exec_wait_pct)
 
 void nv2a_dk_prof_stats(double secs, char *out, size_t n)
 {
+    static uint32_t last_frames;
+    uint32_t cur_frames = __atomic_load_n(&g_dk.stat_frames, __ATOMIC_RELAXED);
+    uint32_t dframes = cur_frames - last_frames;
     uint32_t loaded = 0, total = 0, miss = 0, cused = 0, ccap = 0;
+    last_frames = cur_frames;
     if (!out || n == 0)
         return;
     dk_shader_stats(g_dk.sh, &loaded, &total, &miss, &cused, &ccap);
     snprintf(out, n,
              "DK %.1f/s draws=%u clears=%u blits=%u sgn=%u cz=%u zconv=%u sh=%u/%u miss=%u code=%uK/%uK",
-             secs > 0.0 ? (double)g_dk.stat_frames / secs : 0.0,
+             secs > 0.0 ? (double)dframes / secs : 0.0,
              g_dk.stat_draws, g_dk.stat_clears, g_dk.stat_blits,
              g_dk.stat_sgn_draws, g_dk.stat_cz_loads, g_dk.stat_zconv,
              loaded, total, miss, cused >> 10, ccap >> 10);

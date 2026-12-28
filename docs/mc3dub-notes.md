@@ -74,6 +74,8 @@ Notes for replacing the Nintendo Switch OpenGL renderer (`nv2a_gl`, Mesa/Nouveau
 
 ## Known Open Items / Console Checks
 
+- Run 2 in Ryujinx reached `rockstar.bik`, `sdlogo.bik`, and `mc3intro.bik` with **0 missing shaders** (`15/15` DKSH modules, 31,488 B) and **0 `[DK-DBG]` errors**.
+- Extended playthrough needed to capture all menu/garage/race/rain/headlight `ProgRec`s into `mc3dub.dkpk`.
 - Console hardware FPS & GPU time via `MC3_PERF` (emulator numbers are never used to compare speed).
-- Verify headlight beams (`color_to_depth` + `signed_blend` two-pass) against GL reference frames in RenderDoc.
+- Verify headlight beams (`color_to_depth` + `signed_blend` two-pass) and motion blur (`zconv`) against GL reference frames in RenderDoc.
 - Rebuild `mc3dub.dkpk` after every real playthrough that appends new entries to `progcache_missing.bin` / `progcache.bin`.
