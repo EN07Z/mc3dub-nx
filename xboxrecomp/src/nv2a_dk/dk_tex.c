@@ -25,12 +25,36 @@ static uint32_t align_up(uint32_t v, uint32_t a)
 
 /* ── GPU Image Pool ────────────────────────────────────────────────── */
 
+void dk_fix_tile_size(DkImageLayoutMaker *m, uint32_t rows)
+{
+    uint32_t gobs, tile, shrunk;
+    if (m->flags & (DkImageFlags_PitchLinear | DkImageFlags_CustomTileSize | DkImageFlags_UsageVideo))
+        return;
+    if (m->type == DkImageType_1D || m->type == DkImageType_1DArray ||
+        m->type == DkImageType_3D || m->type == DkImageType_Buffer)
+        return;
+    if ((m->type == DkImageType_2DMS || m->type == DkImageType_2DMSArray) &&
+        (m->msMode == DkMsMode_4x || m->msMode == DkMsMode_8x))
+        rows *= 2u;
+    gobs = (rows + rows / 2u + 7u) / 8u;
+    tile = gobs >= 16u ? 4u : gobs >= 8u ? 3u : gobs >= 4u ? 2u : gobs >= 2u ? 1u : 0u;
+    shrunk = tile;
+    while (shrunk > 0u && (8u << (shrunk - 1u)) >= rows)
+        shrunk--;
+    if (shrunk != tile) {
+        m->flags |= DkImageFlags_CustomTileSize;
+        m->tileSize = (DkTileSize)shrunk;
+    }
+}
+
 int dk_img_pool_init(DkImgPool *p, DkDevice dev, uint32_t size)
 {
     DkMemBlockMaker m;
     memset(p, 0, sizeof(*p));
     p->dev = dev;
     p->size = align_up(size, DK_MEMBLOCK_ALIGNMENT);
+    fprintf(stderr, "  [DK] alloc image pool: %u KiB\n", p->size >> 10);
+    fflush(stderr);
     dkMemBlockMakerDefaults(&m, dev, p->size);
     m.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
     p->mem = dkMemBlockCreate(&m);
@@ -148,7 +172,29 @@ struct DkTexCache {
     uint32_t           white_desc;
     uint32_t           default_samp;
     int                white_uploaded;
+    int                descs_dirty;
+    int                transfers_dirty;
 };
+
+int dk_tex_take_descs_dirty(DkTexCache *tc)
+{
+    int d;
+    if (!tc)
+        return 0;
+    d = tc->descs_dirty;
+    tc->descs_dirty = 0;
+    return d;
+}
+
+int dk_tex_take_transfers_dirty(DkTexCache *tc)
+{
+    int d;
+    if (!tc)
+        return 0;
+    d = tc->transfers_dirty;
+    tc->transfers_dirty = 0;
+    return d;
+}
 
 int dk_tex_cache_init(DkTexCache **out, DkDevice dev, DkImgPool *img_pool,
                       DkMemBlock desc_mem, uint32_t img_desc_off, uint32_t samp_desc_off)
@@ -221,6 +267,7 @@ void dk_tex_write_img_desc(DkTexCache *tc, uint32_t desc_id, const DkImageView *
     if (desc_id >= DK_MAX_IMG_DESCS)
         return;
     dkImageDescriptorInitialize(&tc->img_descs[desc_id], view, false, false);
+    tc->descs_dirty = 1;
 }
 
 uint32_t dk_tex_get_sampler(DkTexCache *tc, DkFilter min_f, DkFilter mag_f,
@@ -250,6 +297,7 @@ uint32_t dk_tex_get_sampler(DkTexCache *tc, DkFilter min_f, DkFilter mag_f,
     tc->samps[i].key = s;
     tc->samps[i].id = i;
     dkSamplerDescriptorInitialize(&tc->samp_descs[i], &s);
+    tc->descs_dirty = 1;
     return i;
 }
 
@@ -294,8 +342,10 @@ void dk_tex_ensure_uploaded(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up)
     static const uint32_t white = 0xFFFFFFFFu;
     if (tc->white_uploaded)
         return;
-    if (dk_tex_upload_rgba(cb, up, &tc->white_view, &white, 1, 1, 4))
+    if (dk_tex_upload_rgba(cb, up, &tc->white_view, &white, 1, 1, 4)) {
         tc->white_uploaded = 1;
+        tc->transfers_dirty = 1;
+    }
 }
 
 /* Sample a sparse content hash across guest texture bytes so animations and
@@ -438,6 +488,7 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
         lm.dimensions[0] = w;
         lm.dimensions[1] = h;
         lm.mipLevels = 1; /* single mip upload path for now; mipgen can follow */
+        dk_fix_tile_size(&lm, dxt_ok ? ((h + 3u) / 4u) : h);
         dkImageLayoutInitialize(&layout, &lm);
         off = dk_img_pool_alloc(tc->img_pool, (uint32_t)dkImageLayoutGetSize(&layout),
                                 dkImageLayoutGetAlignment(&layout));
@@ -457,6 +508,7 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
                 DkImageRect rect = { 0, 0, 0, w, h, 1 };
                 memcpy(dst, (const uint8_t *)((uintptr_t)g_xbox_mem_offset + tex_va), bytes);
                 dkCmdBufCopyBufferToImage(cb, &src, &slot->view, &rect, 0);
+                tc->transfers_dirty = 1;
             }
         } else {
             uint32_t *argb = (uint32_t *)malloc((size_t)w * h * 4u);
@@ -470,7 +522,8 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
                 nt.addr_u = addr_reg & 0xFu;
                 nt.addr_v = (addr_reg >> 8) & 0xFu;
                 if (nv2a_backend_decode_texture(&nt, argb)) {
-                    dk_tex_upload_rgba(cb, up, &slot->view, argb, w, h, w * 4u);
+                    if (dk_tex_upload_rgba(cb, up, &slot->view, argb, w, h, w * 4u))
+                        tc->transfers_dirty = 1;
                 }
                 free(argb);
             }

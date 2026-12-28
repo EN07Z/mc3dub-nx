@@ -82,6 +82,7 @@ DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_
     lm.dimensions[0] = pw;
     lm.dimensions[1] = ph;
     lm.mipLevels = 1;
+    dk_fix_tile_size(&lm, ph);
     dkImageLayoutInitialize(&layout, &lm);
     off = dk_img_pool_alloc(sc->img_pool, (uint32_t)dkImageLayoutGetSize(&layout),
                             dkImageLayoutGetAlignment(&layout));
@@ -132,6 +133,7 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va, uint32_t w, uint32_
     lm.dimensions[0] = pw;
     lm.dimensions[1] = ph;
     lm.mipLevels = 1;
+    dk_fix_tile_size(&lm, ph);
     dkImageLayoutInitialize(&layout, &lm);
     off = dk_img_pool_alloc(sc->img_pool, (uint32_t)dkImageLayoutGetSize(&layout),
                             dkImageLayoutGetAlignment(&layout));

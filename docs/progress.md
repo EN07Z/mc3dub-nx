@@ -35,6 +35,22 @@
 - Fixed delta frame-rate calculation in `nv2a_dk_prof_stats()` and hooked `g_mv.out_desc` movie-upscale binding in `dk_draw_raw()` with barrier.
 - **Run 2** (15-module `mc3dub.dkpk`): **0 missing shaders** (`miss=0`, `sh=8/15`, `code=18K/16383K`), 0 `[DK-DBG]` errors, `rockstar.bik` (209 frames), `sdlogo.bik` (239 frames, 0 ms drop / 0 ms insert / 0 underruns), `mc3intro.bik`, steady 30.0 fps in Ryujinx (not a console speed comparison).
 
+### Step 5: Study 3 Reference Deko3D Ports & Harden `nv2a_dk` (`r2-deko3d-hardened`)
+- Release builds now go under `C:\Users\Aykhan\Documents\recomps\mc3dub\build\<release-folder>\` (`r1-deko3d\`, `r2-deko3d-hardened\`).
+- Studied `SantiBros/SpiderMan2-2004-NX`, `ip-xc/thug2-nx`, and `nx-mod/haloce-nx` via GitHub API (no clones/downloads).
+- Applied concrete improvements:
+  - `DK_CMD_SLACK = 256` + `dk_cmd_add_mem` (`cbAddMem` 1 MiB overflow blocks) in `nv2a_dk.c` (`thug2-nx`).
+  - `dk_fix_tile_size()` (`FixTileSize`) in `dk_tex.c` and `dk_surf.c` (`thug2-nx` / SwitchWakerHD).
+  - Exact `pending_render` / `pending_transfer` / `descs_dirty` / `code_dirty` tracking with `DkTiledCacheOp_Flush` before `DkBarrier_Full` (`SpiderMan2-2004-NX`).
+  - `dkSwapchainAcquireImage` + `dkQueueWaitFence` and `dkQueueIsInErrorState` checks (`thug2-nx`).
+  - Log-and-flush before `dkMemBlockCreate` (`haloce-nx`).
+  - Removed early `return;` in `fs_present_fxaa` (`tools/dk_shaders.py`).
+  - Documented `uam` 1.1.0 patches 6–8 (`devkitPro/uam#7`) in `docs/mc3dub-notes.md`.
+- Rebuilt `mc3dub.dkpk` (15 modules, 31.0 KiB, 0 failures) and staged `build\r2-deko3d-hardened\`.
+- Verified ELF (zero Mesa/EGL/GL/`drm_nouveau` symbols) and 40s Ryujinx run:
+  - **0 missing shaders**, **0 `[DK-DBG]` errors**, **0 `Pret` / `Invalid return` warnings**.
+  - Reached `rockstar.bik` (209 frames), `sdlogo.bik` (239 frames, 0 ms drop / 0 ms insert / 0 underruns), `mc3intro.bik` at 30.0 fps (emulator pacing only, not a console speed comparison).
+
 ### Next Steps
 - Extended playthrough (menus, flythrough, garage, races, rain, career loading, headlights) to capture all game `ProgRec`s into `progcache_missing.bin` and rebuild `mc3dub.dkpk`.
 - Build GL comparison NRO (`GL=1`) and diff boot/movie/menu/race/headlight frames side-by-side via RenderDoc (`tools/rdc_run.ps1`).

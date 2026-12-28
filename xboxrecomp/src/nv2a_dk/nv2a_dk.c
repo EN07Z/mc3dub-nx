@@ -54,6 +54,11 @@
 #define DK_FB_W          1280u
 #define DK_FB_H          720u
 #define DK_PUSH_CHUNK    1024u         /* Ryujinx constant-update staging friendly */
+/* deko3d 0.5.0 dkCmdBufBindVtxBuffers reserves 5 words/buf and writes 6;
+ * leaving 256 B slack per slice avoids writing past piece end (thug2-nx). */
+#define DK_CMD_SLACK     256u
+#define DK_CMD_PIECE     (64u << 10)
+#define DK_MAX_CMD_OVERFLOW 16u
 
 typedef struct {
     uint32_t   magic, xform, vp_start, slots;
@@ -85,6 +90,15 @@ static struct {
     uint32_t       slot;
     uint32_t       frame_id;
     int            cmd_open;
+    uint32_t       cmd_used[DK_FRAMES];
+    DkMemBlock     cmd_overflow[DK_FRAMES][DK_MAX_CMD_OVERFLOW];
+    uint32_t       cmd_overflow_sz[DK_FRAMES][DK_MAX_CMD_OVERFLOW];
+    uint32_t       cmd_overflow_used[DK_FRAMES];
+
+    /* Barrier/cache tracking (SpiderMan2 dk_gl.cpp + thug2-nx dk_core.cpp). */
+    int            pending_render;
+    int            pending_transfer;
+    int            gpu_faulted;
 
     /* Fixed UBO GPU addresses (aligned to 256 B) for dkCmdBufPushConstants. */
     DkMemBlock     ubo_mem;
@@ -179,17 +193,103 @@ static void push_ubo(DkCmdBuf cb, DkGpuAddr addr, uint32_t total_sz, const void 
     }
 }
 
+static void emit_barrier(DkBarrier mode, uint32_t inv)
+{
+    if (mode == DkBarrier_Full && g_dk.pending_render)
+        dkCmdBufTiledCacheOp(g_dk.cb, DkTiledCacheOp_Flush);
+    dkCmdBufBarrier(g_dk.cb, mode, inv);
+    if (mode != DkBarrier_None) {
+        g_dk.pending_render = 0;
+        if (mode == DkBarrier_Full)
+            g_dk.pending_transfer = 0;
+    }
+}
+
+static void sync_gpu_caches(int need_full)
+{
+    uint32_t inv = 0;
+    DkBarrier mode = DkBarrier_None;
+    if (dk_tex_take_transfers_dirty(g_dk.tex))
+        g_dk.pending_transfer = 1;
+    if (dk_tex_take_descs_dirty(g_dk.tex))
+        inv |= DkInvalidateFlags_Descriptors;
+    if (dk_shader_take_code_dirty(g_dk.sh))
+        inv |= DkInvalidateFlags_Shader;
+    if (need_full || g_dk.pending_transfer) {
+        mode = DkBarrier_Full;
+        inv |= DkInvalidateFlags_Image;
+    }
+    if (mode != DkBarrier_None || inv != 0)
+        emit_barrier(mode, inv);
+}
+
+static void dk_cmd_add_mem(void *user, DkCmdBuf cb, size_t min_req)
+{
+    uint32_t s = g_dk.slot;
+    uint32_t slice = DK_CMD_MEM_SZ / DK_FRAMES;
+    uint32_t want = align_up((uint32_t)(min_req + DK_CMD_SLACK > DK_CMD_PIECE
+                                        ? min_req + DK_CMD_SLACK : DK_CMD_PIECE),
+                             DK_MEMBLOCK_ALIGNMENT);
+    (void)user;
+    if (g_dk.cmd_used[s] + want <= slice) {
+        dkCmdBufAddMemory(cb, g_dk.cmd_mem, s * slice + g_dk.cmd_used[s], want - DK_CMD_SLACK);
+        g_dk.cmd_used[s] += want;
+        return;
+    }
+    {
+        uint32_t idx = g_dk.cmd_overflow_used[s];
+        if (idx < DK_MAX_CMD_OVERFLOW) {
+            if (!g_dk.cmd_overflow[s][idx] || g_dk.cmd_overflow_sz[s][idx] < want) {
+                uint32_t bsz = want > (1u << 20) ? want : (1u << 20);
+                DkMemBlockMaker mm;
+                if (g_dk.cmd_overflow[s][idx])
+                    dkMemBlockDestroy(g_dk.cmd_overflow[s][idx]);
+                fprintf(stderr, "  [DK] alloc cmdbuf overflow slot=%u idx=%u (%u KiB)\n",
+                        s, idx, bsz >> 10);
+                fflush(stderr);
+                dkMemBlockMakerDefaults(&mm, g_dk.dev, bsz);
+                mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+                g_dk.cmd_overflow[s][idx] = dkMemBlockCreate(&mm);
+                g_dk.cmd_overflow_sz[s][idx] = bsz;
+            }
+            if (g_dk.cmd_overflow[s][idx]) {
+                dkCmdBufAddMemory(cb, g_dk.cmd_overflow[s][idx], 0,
+                                  g_dk.cmd_overflow_sz[s][idx] - DK_CMD_SLACK);
+                g_dk.cmd_overflow_used[s] = idx + 1u;
+            }
+        }
+    }
+}
+
+static int dk_check_queue(const char *where)
+{
+    if (g_dk.gpu_faulted)
+        return 0;
+    if (dkQueueIsInErrorState(g_dk.queue)) {
+        fprintf(stderr, "  [DK] GPU queue entered error state before %s\n", where);
+        fflush(stderr);
+        g_dk.gpu_faulted = 1;
+        return 0;
+    }
+    return 1;
+}
+
 static void cmdbuf_begin_frame(void)
 {
     uint32_t slot_sz = DK_CMD_MEM_SZ / DK_FRAMES;
+    uint32_t first_sz = DK_CMD_PIECE < slot_sz ? DK_CMD_PIECE : slot_sz;
     if (g_dk.cmd_open)
         return;
     dkFenceWait(&g_dk.frame_fences[g_dk.slot], -1);
     dkCmdBufClear(g_dk.cb);
-    dkCmdBufAddMemory(g_dk.cb, g_dk.cmd_mem, g_dk.slot * slot_sz, slot_sz);
+    dkCmdBufAddMemory(g_dk.cb, g_dk.cmd_mem, g_dk.slot * slot_sz, first_sz - DK_CMD_SLACK);
+    g_dk.cmd_used[g_dk.slot] = first_sz;
+    g_dk.cmd_overflow_used[g_dk.slot] = 0;
     dk_upload_begin_slot(&g_dk.upload, g_dk.slot);
     dk_tex_bind_sets(g_dk.tex, g_dk.cb);
     dk_tex_ensure_uploaded(g_dk.tex, g_dk.cb, &g_dk.upload);
+    g_dk.pending_render = 0;
+    g_dk.pending_transfer = 0;
     g_dk.cmd_open = 1;
 }
 
@@ -199,10 +299,12 @@ static void cmdbuf_submit_flush(int signal_fence)
     if (!g_dk.cmd_open)
         return;
     list = dkCmdBufFinishList(g_dk.cb);
-    dkQueueSubmitCommands(g_dk.queue, list);
-    if (signal_fence)
-        dkQueueSignalFence(g_dk.queue, &g_dk.frame_fences[g_dk.slot], false);
-    dkQueueFlush(g_dk.queue);
+    if (dk_check_queue("submit")) {
+        dkQueueSubmitCommands(g_dk.queue, list);
+        if (signal_fence)
+            dkQueueSignalFence(g_dk.queue, &g_dk.frame_fences[g_dk.slot], false);
+        dkQueueFlush(g_dk.queue);
+    }
     g_dk.cmd_open = 0;
 }
 
@@ -267,7 +369,10 @@ static int dk_init(void)
         return 0;
     }
 
-    /* 3. Large DkMemBlock allocations. */
+    /* 3. Large DkMemBlock allocations (log before each: deko3d aborts on failure). */
+    fprintf(stderr, "  [DK] alloc code=%uK desc=%uK cmd=%uK ubo=16K upload=%uK\n",
+            DK_CODE_MEM_SZ >> 10, DK_DESC_MEM_SZ >> 10, DK_CMD_MEM_SZ >> 10, DK_UPLOAD_MEM_SZ >> 10);
+    fflush(stderr);
     dkMemBlockMakerDefaults(&mm, g_dk.dev, DK_CODE_MEM_SZ);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
     g_dk.code_mem = dkMemBlockCreate(&mm);
@@ -320,8 +425,10 @@ static int dk_init(void)
     snprintf(miss_path, sizeof miss_path, "sdmc:/switch/%s/progcache_missing.bin", XBOXRECOMP_APP_NAME);
     dk_shader_cache_init(&g_dk.sh, g_dk.code_mem, pack_path, miss_path);
 
-    /* 6. Command buffer. */
+    /* 6. Command buffer with overflow callback (cbAddMem). */
     dkCmdBufMakerDefaults(&cbm, g_dk.dev);
+    cbm.userData = &g_dk;
+    cbm.cbAddMem = dk_cmd_add_mem;
     g_dk.cb = dkCmdBufCreate(&cbm);
     if (!g_dk.cb) {
         fprintf(stderr, "  [DK] dkCmdBufCreate failed\n");
@@ -450,7 +557,7 @@ static void color_to_depth_pass(const DkSurf *cs, DkSurf *zs)
     shaders[0] = vs;
     shaders[1] = fs;
 
-    dkCmdBufBarrier(g_dk.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
     dkCmdBufBindRenderTargets(g_dk.cb, &no_col, 0, &zs->depth_view);
     dkRasterizerStateDefaults(&rs);
     rs.cullMode = DkFace_None;
@@ -586,6 +693,7 @@ static void movie_gpu_update(void)
     dk_tex_upload_r8(g_dk.cb, &g_dk.upload, &g_mv.view_y, g_mv.y, mw, mh, (uint32_t)g_mv.ys);
     dk_tex_upload_r8(g_dk.cb, &g_dk.upload, &g_mv.view_u, g_mv.u, cw, ch, (uint32_t)g_mv.us);
     dk_tex_upload_r8(g_dk.cb, &g_dk.upload, &g_mv.view_v, g_mv.v, cw, ch, (uint32_t)g_mv.vs);
+    g_dk.pending_transfer = 1;
 
     memset(&u, 0, sizeof(u));
     memcpy(u.p0, &g_mv.m[0], 16);
@@ -657,6 +765,7 @@ static void dk_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         dkCmdBufClearDepthStencil(g_dk.cb, (flags & 0x1u) != 0, z,
                                   (flags & 0x2u) ? 0xFF : 0x00, st);
     }
+    g_dk.pending_render = 1;
     g_dk.last_surf = cs;
     g_dk.stat_clears++;
 }
@@ -918,6 +1027,9 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         memcpy(idst, b->indices, ibytes);
     }
 
+    /* Ensure copy-engine uploads, descriptors and new shader code are visible. */
+    sync_gpu_caches(0);
+
     /* Bind render targets & state. */
     cv = &cs->color_view;
     dkCmdBufBindRenderTargets(g_dk.cb, &cv, 1, zv);
@@ -991,6 +1103,7 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     }
 
     cs->drawn_seq = ++g_dk.surf.seq;
+    g_dk.pending_render = 1;
     g_dk.last_surf = cs;
     g_dk.stat_draws++;
 }
@@ -1022,15 +1135,19 @@ static void dk_blit(const Nv2aBlit *b)
     dr.width = sr.width;
     dr.height = sr.height;
     dr.depth = 1;
-    dkCmdBufBarrier(g_dk.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    /* Copy/2D engines run beside 3D: flush tiled cache + Full barrier first. */
+    if (g_dk.pending_render || g_dk.pending_transfer)
+        emit_barrier(DkBarrier_Full, DkInvalidateFlags_Image);
     dkCmdBufCopyImage(g_dk.cb, &src->color_view, &sr, &dst->color_view, &dr, 0);
+    g_dk.pending_transfer = 1;
     dst->drawn_seq = ++g_dk.surf.seq;
     g_dk.stat_blits++;
 }
 
 static void dk_flip(void)
 {
-    int img_slot;
+    int img_slot = 0;
+    DkFence acq_fence;
     const DkImageView *fbv;
     const DkShader *fxaa_fs, *ph_fs;
     DkViewport vp;
@@ -1044,13 +1161,17 @@ static void dk_flip(void)
     if (g_dk.movie_hd)
         movie_gpu_update();
 
-    /* Acquire NWindow swapchain image. */
-    img_slot = dkQueueAcquireImage(g_dk.queue, g_dk.swapchain);
+    /* Acquire NWindow swapchain image and wait for its acquire fence on GPU. */
+    dkSwapchainAcquireImage(g_dk.swapchain, &img_slot, &acq_fence);
     if (img_slot < 0 || (uint32_t)img_slot >= DK_FRAMES)
         return;
+    if (dk_check_queue("acquire fence"))
+        dkQueueWaitFence(g_dk.queue, &acq_fence);
     fbv = &g_dk.fb_views[img_slot];
 
-    dkCmdBufBarrier(g_dk.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    sync_gpu_caches(g_dk.pending_transfer);
+    if (g_dk.pending_render)
+        emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
     dkCmdBufBindRenderTargets(g_dk.cb, &fbv, 1, NULL);
     sc.x = 0; sc.y = 0; sc.width = DK_FB_W; sc.height = DK_FB_H;
     dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
@@ -1120,7 +1241,8 @@ static void dk_flip(void)
     }
 
     cmdbuf_submit_flush(1);
-    dkQueuePresentImage(g_dk.queue, g_dk.swapchain, img_slot);
+    if (dk_check_queue("present"))
+        dkQueuePresentImage(g_dk.queue, g_dk.swapchain, img_slot);
 
     g_dk.slot = (g_dk.slot + 1u) % DK_FRAMES;
     g_dk.frame_id++;

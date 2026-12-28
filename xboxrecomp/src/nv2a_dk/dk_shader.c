@@ -49,6 +49,7 @@ struct DkShaderCache {
     uint32_t      slot_cap;   /* power of 2 */
     uint32_t      entry_count;
     uint32_t      loaded_count;
+    int           code_dirty;
 
     uint64_t     *miss_keys;
     uint32_t      miss_count;
@@ -175,6 +176,7 @@ static int load_slot_dksh(DkShaderCache *c, DkShaderSlot *s)
     }
     s->loaded = 1;
     c->loaded_count++;
+    c->code_dirty = 1;
     return 1;
 }
 
@@ -336,6 +338,16 @@ void dk_shader_note_missing(DkShaderCache *c, uint64_t key, uint32_t stage,
             fclose(f);
         }
     }
+}
+
+int dk_shader_take_code_dirty(DkShaderCache *c)
+{
+    int d;
+    if (!c)
+        return 0;
+    d = c->code_dirty;
+    c->code_dirty = 0;
+    return d;
 }
 
 void dk_shader_stats(const DkShaderCache *c, uint32_t *loaded, uint32_t *pack_total,

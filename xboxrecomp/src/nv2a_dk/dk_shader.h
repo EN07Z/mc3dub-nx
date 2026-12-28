@@ -31,6 +31,10 @@ const DkShader *dk_shader_fallback_fs(DkShaderCache *c);
 void dk_shader_note_missing(DkShaderCache *c, uint64_t key, uint32_t stage,
                             const void *prog_rec, size_t prog_rec_size);
 
+/* Returns nonzero (and resets the flag) if new DKSH code was loaded since
+ * the last call, so the renderer emits DkInvalidateFlags_Shader. */
+int dk_shader_take_code_dirty(DkShaderCache *c);
+
 /* Stats for MC3_PERF. */
 void dk_shader_stats(const DkShaderCache *c, uint32_t *loaded, uint32_t *pack_total,
                      uint32_t *missing, uint32_t *code_used, uint32_t *code_cap);

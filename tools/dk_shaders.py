@@ -210,63 +210,63 @@ void main() {
     float sharp = u_band_opt.z;
     if (!do_fxaa) {
         oColor = vec4(cM, 1.0);
-        return;
-    }
-    float m = L(cM);
-    float n = LA(uv + vec2(0.0, -r.y)), s = LA(uv + vec2(0.0, r.y));
-    float e = LA(uv + vec2(r.x, 0.0)), w = LA(uv + vec2(-r.x, 0.0));
-    float lo = min(m, min(min(n, s), min(e, w)));
-    float hi = max(m, max(max(n, s), max(e, w)));
-    float range = hi - lo;
-    if (range < max(0.0312, hi * 0.125)) {
-        if (sharp > 0.0) {
-            vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
-            vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
-            vec3 mn = min(cM, min(min(cn, cs), min(ce, cw)));
-            vec3 mx = max(cM, max(max(cn, cs), max(ce, cw)));
-            vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-            vec3 wt = -amp * sharp;
-            cM = clamp((cM + wt * (cn + cs + ce + cw)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    } else {
+        float m = L(cM);
+        float n = LA(uv + vec2(0.0, -r.y)), s = LA(uv + vec2(0.0, r.y));
+        float e = LA(uv + vec2(r.x, 0.0)), w = LA(uv + vec2(-r.x, 0.0));
+        float lo = min(m, min(min(n, s), min(e, w)));
+        float hi = max(m, max(max(n, s), max(e, w)));
+        float range = hi - lo;
+        if (range < max(0.0312, hi * 0.125)) {
+            if (sharp > 0.0) {
+                vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
+                vec3 ce = S(uv + vec2(r.x, 0.0)), cw = S(uv + vec2(-r.x, 0.0));
+                vec3 mn = min(cM, min(min(cn, cs), min(ce, cw)));
+                vec3 mx = max(cM, max(max(cn, cs), max(ce, cw)));
+                vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+                vec3 wt = -amp * sharp;
+                cM = clamp((cM + wt * (cn + cs + ce + cw)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+            }
+            oColor = vec4(cM, 1.0);
+        } else {
+            float nw = LA(uv + vec2(-r.x, -r.y)), ne = LA(uv + vec2(r.x, -r.y));
+            float sw = LA(uv + vec2(-r.x, r.y)), se = LA(uv + vec2(r.x, r.y));
+            float eh = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
+            float ev = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
+            bool horz = eh >= ev;
+            float a = horz ? n : w, b = horz ? s : e;
+            float ga = a - m, gb = b - m;
+            bool sideA = abs(ga) >= abs(gb);
+            float grad = 0.25 * max(abs(ga), abs(gb));
+            float stp = horz ? r.y : r.x;
+            float side = sideA ? a : b;
+            if (sideA) stp = -stp;
+            float mid = 0.5 * (m + side);
+            vec2 p0 = uv, dir = horz ? vec2(r.x, 0.0) : vec2(0.0, r.y);
+            if (horz) p0.y += 0.5 * stp; else p0.x += 0.5 * stp;
+            vec2 pn = p0 - dir, pp = p0 + dir;
+            float en = LA(pn) - mid, ep = LA(pp) - mid;
+            bool dn = abs(en) >= grad, dp = abs(ep) >= grad;
+            const float Q[11] = float[11](1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+            for (int i = 0; i < 11 && !(dn && dp); i++) {
+                if (!dn) { pn -= dir * Q[i]; en = LA(pn) - mid; dn = abs(en) >= grad; }
+                if (!dp) { pp += dir * Q[i]; ep = LA(pp) - mid; dp = abs(ep) >= grad; }
+            }
+            float distN = horz ? uv.x - pn.x : uv.y - pn.y;
+            float distP = horz ? pp.x - uv.x : pp.y - uv.y;
+            bool nearN = distN < distP;
+            float dist = min(distN, distP), span = distN + distP;
+            bool good = ((nearN ? en : ep) < 0.0) != (m - mid < 0.0);
+            float off = good ? 0.5 - dist / span : 0.0;
+            float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0;
+            float sp = clamp(abs(avg - m) / range, 0.0, 1.0);
+            sp = (-2.0 * sp + 3.0) * sp * sp;
+            off = max(off, sp * sp * 0.75);
+            vec2 f = uv;
+            if (horz) f.y += off * stp; else f.x += off * stp;
+            oColor = vec4(S(f), 1.0);
         }
-        oColor = vec4(cM, 1.0);
-        return;
     }
-    float nw = LA(uv + vec2(-r.x, -r.y)), ne = LA(uv + vec2(r.x, -r.y));
-    float sw = LA(uv + vec2(-r.x, r.y)), se = LA(uv + vec2(r.x, r.y));
-    float eh = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
-    float ev = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
-    bool horz = eh >= ev;
-    float a = horz ? n : w, b = horz ? s : e;
-    float ga = a - m, gb = b - m;
-    bool sideA = abs(ga) >= abs(gb);
-    float grad = 0.25 * max(abs(ga), abs(gb));
-    float stp = horz ? r.y : r.x;
-    float side = sideA ? a : b;
-    if (sideA) stp = -stp;
-    float mid = 0.5 * (m + side);
-    vec2 p0 = uv, dir = horz ? vec2(r.x, 0.0) : vec2(0.0, r.y);
-    if (horz) p0.y += 0.5 * stp; else p0.x += 0.5 * stp;
-    vec2 pn = p0 - dir, pp = p0 + dir;
-    float en = LA(pn) - mid, ep = LA(pp) - mid;
-    bool dn = abs(en) >= grad, dp = abs(ep) >= grad;
-    const float Q[11] = float[11](1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
-    for (int i = 0; i < 11 && !(dn && dp); i++) {
-        if (!dn) { pn -= dir * Q[i]; en = LA(pn) - mid; dn = abs(en) >= grad; }
-        if (!dp) { pp += dir * Q[i]; ep = LA(pp) - mid; dp = abs(ep) >= grad; }
-    }
-    float distN = horz ? uv.x - pn.x : uv.y - pn.y;
-    float distP = horz ? pp.x - uv.x : pp.y - uv.y;
-    bool nearN = distN < distP;
-    float dist = min(distN, distP), span = distN + distP;
-    bool good = ((nearN ? en : ep) < 0.0) != (m - mid < 0.0);
-    float off = good ? 0.5 - dist / span : 0.0;
-    float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0;
-    float sp = clamp(abs(avg - m) / range, 0.0, 1.0);
-    sp = (-2.0 * sp + 3.0) * sp * sp;
-    off = max(off, sp * sp * 0.75);
-    vec2 f = uv;
-    if (horz) f.y += off * stp; else f.x += off * stp;
-    oColor = vec4(S(f), 1.0);
 }
 """,
     ),

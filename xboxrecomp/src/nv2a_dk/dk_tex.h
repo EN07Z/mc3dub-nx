@@ -58,6 +58,15 @@ int  dk_tex_cache_init(DkTexCache **out, DkDevice dev, DkImgPool *img_pool,
                        DkMemBlock desc_mem, uint32_t img_desc_off, uint32_t samp_desc_off);
 void dk_tex_cache_destroy(DkTexCache *tc);
 
+/* Deko3D 0.5.0 tile-size fix (from SwitchWakerHD / thug2-nx): avoids layout
+ * vs descriptor mismatch on block-linear 2D images of 6-8 GOB-row height. */
+void dk_fix_tile_size(DkImageLayoutMaker *m, uint32_t rows);
+
+/* Returns nonzero (and clears flag) if descriptors or copy-engine transfers
+ * occurred since the last check, so barriers/invalidations are exact. */
+int dk_tex_take_descs_dirty(DkTexCache *tc);
+int dk_tex_take_transfers_dirty(DkTexCache *tc);
+
 /* Bind the descriptor sets once per command buffer. */
 void dk_tex_bind_sets(DkTexCache *tc, DkCmdBuf cb);
 
