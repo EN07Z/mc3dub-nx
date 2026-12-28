@@ -269,18 +269,15 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         return NULL;
     home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE);
 
-    /* Shared pass first: after start-up almost every call finds an existing
-     * entry, and taking the table exclusively for each of those would put a
-     * global serialisation point in front of the title's own locks. */
-    AcquireSRWLockShared(&g_cs_table_lock);
+    /* Lock-free acquire lookup first: entries are never deleted or moved once
+     * slot->key is published with release semantics, so the hot path (~15k/s
+     * RtlEnter/LeaveCriticalSection calls) avoids acquiring g_cs_table_lock. */
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
         XBOX_CS_SLOT* slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
-        if (slot->key == key) { found = &slot->cs; break; }
-        if (slot->key == 0) break;
+        uintptr_t sk = __atomic_load_n(&slot->key, __ATOMIC_ACQUIRE);
+        if (sk == key) return &slot->cs;
+        if (sk == 0) break;
     }
-    ReleaseSRWLockShared(&g_cs_table_lock);
-    if (found)
-        return found;
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -288,9 +285,7 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         if (slot->key == key) { found = &slot->cs; break; }
         if (slot->key == 0) {
             InitializeCriticalSection(&slot->cs);
-            slot->key = key;             /* published last: a shared reader
-                                          * that sees the key sees a live
-                                          * lock behind it */
+            __atomic_store_n(&slot->key, key, __ATOMIC_RELEASE);
             found = &slot->cs;
             break;
         }
@@ -316,9 +311,13 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
  */
 /* The guest VA is what cross-references against a disassembly; the native
  * pointer does not. */
+#include "xbox_memory_layout.h"
+#if defined(__GNUC__) || defined(__clang__)
+extern __attribute__((visibility("hidden"))) ptrdiff_t g_xbox_mem_offset;
+#else
 extern ptrdiff_t g_xbox_mem_offset;
+#endif
 
-extern RECOMP_TLS uint32_t g_esp;
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
 
 /* A guest backtrace, printed where the guest is standing.

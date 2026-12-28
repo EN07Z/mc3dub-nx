@@ -58,16 +58,13 @@ int xbox_log_quiet(void)
     return quiet;
 }
 
-/* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
- * xbox_memory_layout.h and must match the definitions there -- a plain extern
- * here binds to the TLS template rather than the calling thread's copy, which
- * reads as every register being zero. */
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
-extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
-extern RECOMP_TLS uint32_t g_ebp;          /* the guest frame chain (wait report) */
+/* Access to recompiled code registers comes from xbox_memory_layout.h (g_recomp_cpu). */
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
-extern RECOMP_TLS uint32_t g_seh_ebp;
+#if defined(__GNUC__) || defined(__clang__)
+extern __attribute__((visibility("hidden"))) ptrdiff_t g_xbox_mem_offset;
+#else
 extern ptrdiff_t g_xbox_mem_offset;
+#endif
 
 /* Dispatch table lookup (for function pointer args) */
 typedef void (*recomp_func_t)(void);
@@ -616,6 +613,9 @@ static int gil_enabled(void)
  * holder then yields -- the pre-emption the Xbox's scheduler would do. Loops
  * that wait without a kernel call (a stream poll that finds nothing yet)
  * would otherwise hold the lock against the very thread they wait for. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
 volatile int g_gil_contended;
 static RECOMP_TLS int t_gil_nopreempt;      /* inside an ISR or DPC */
 int xbox_thread_holds_dispatch(void);     /* kernel_hal.c */
@@ -969,6 +969,13 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      * for every thread, which is how two of them ended up inside _lock() each
      * holding the lock the other wanted. */
     g_is_spawned_thread = 1;
+#if defined(__SWITCH__) && defined(__aarch64__)
+    if (recomp_cpu_ptr() != &g_recomp_cpu) {
+        fprintf(stderr, "  [NX] FATAL worker RecompCpu TLS MISMATCH: ptr=%p &g=%p\n",
+                (void *)recomp_cpu_ptr(), (void *)&g_recomp_cpu);
+        fflush(stderr);
+    }
+#endif
     g_esp = s->stack_top;
     g_thread_stack_top = s->stack_top;
     {
@@ -3780,17 +3787,23 @@ static const char* bridge_get_xbox_path(uint32_t obj_attrs_va)
     buf_va = BRIDGE_MEM32(ansi_str_va + 4);
     if (!buf_va) return NULL;
     /* XDK directory searches pass a counted prefix of "directory\\*".
-     * The byte after Length need not be NUL or part of the object name. */
-    static RECOMP_TLS char path[65536];
+     * The byte after Length need not be NUL or part of the object name.
+     * Heap-allocated lazily per thread so a 64 KiB array does not bloat
+     * .tbss and push g_recomp_cpu past 12-bit TLS offsets. */
+    static RECOMP_TLS char *t_obj_path = NULL;
     uint16_t length=BRIDGE_MEM16(ansi_str_va);
     if(length>BRIDGE_MEM16(ansi_str_va+2)) return NULL;
     /* Length <= MaximumLength says the string is self-consistent; it does not
      * say the buffer it names is inside the mapping. Without this, a string
      * near the top of guest memory reads up to 64 KB off the end. */
     if (length && !bridge_va_mapped(buf_va, length)) return NULL;
-    memcpy(path,XBOX_TO_NATIVE(buf_va),length);
-    path[length]='\0';
-    return path;
+    if (!t_obj_path) {
+        t_obj_path = (char *)malloc(65536);
+        if (!t_obj_path) return NULL;
+    }
+    memcpy(t_obj_path,XBOX_TO_NATIVE(buf_va),length);
+    t_obj_path[length]='\0';
+    return t_obj_path;
 }
 
 /* Write NTSTATUS + Information into Xbox IO_STATUS_BLOCK */

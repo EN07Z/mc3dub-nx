@@ -339,6 +339,10 @@ void xbox_WatchInit(void);
  * including both, so the guard keeps that from being a redefinition. Keep the
  * two identical: the generated code and the runtime have to agree on the
  * layout, and nothing else checks. */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #ifndef RECOMP_MMX_DEFINED
 #define RECOMP_MMX_DEFINED
 typedef union RecompMmx {
@@ -360,8 +364,52 @@ typedef union RecompXmm {
     uint32_t u[4];
     int32_t  i[4];
     uint64_t q[2];
+#if defined(__aarch64__)
+    float32x4_t vf;
+    uint32x4_t  vu;
+#endif
 } RecompXmm;
 #endif
+
+#ifndef RECOMP_CPU_DEFINED
+#define RECOMP_CPU_DEFINED
+typedef struct RecompCpu {
+    uint32_t  eax, ecx, edx, esp;       /* +0..12   (paired ldp/stp) */
+    uint32_t  ebx, esi, edi, ebp;       /* +16..28  (paired ldp/stp) */
+    uint32_t  seh_ebp, fs_base;         /* +32..36 */
+    int32_t   df, fp_top;               /* +40..44 */
+    int32_t   fp_cmp;                   /* +48 */
+    uint16_t  fp_control_word, fp_cc;   /* +52..54 */
+    uint32_t  spin_turns;               /* +56 */
+    uint32_t  _pad;                     /* +60 */
+    double    fp_stack[8];              /* +64..127 */
+    RecompXmm xmm[8];                   /* +128..255 */
+    RecompMmx mm[8];                    /* +256..319 */
+} RecompCpu;
+
+#if defined(__GNUC__) || defined(__clang__)
+extern __attribute__((visibility("hidden"))) RECOMP_TLS RecompCpu g_recomp_cpu;
+#else
+extern RECOMP_TLS RecompCpu g_recomp_cpu;
+#endif
+
+#if defined(__SWITCH__) && defined(__aarch64__)
+/* Inline libnx TLS pointer + local-exec tprel offset: avoids bl __aarch64_read_tp
+ * (which forces a stack frame and jumps far across .text) in every lifted function. */
+static __attribute__((const, always_inline)) inline RecompCpu *recomp_cpu_ptr(void)
+{
+    uintptr_t p;
+    __asm__(
+        "mrs %0, tpidrro_el0\n\t"
+        "ldr %0, [%0, #504]\n\t"
+        "add %0, %0, #:tprel_lo12:g_recomp_cpu"
+        : "=r"(p));
+    return (RecompCpu *)p;
+}
+#else
+static inline RecompCpu *recomp_cpu_ptr(void) { return &g_recomp_cpu; }
+#endif
+#endif /* RECOMP_CPU_DEFINED */
 
 #define XBOX_STACK_SIZE     (8 * 1024 * 1024)
 
@@ -398,7 +446,42 @@ typedef union RecompXmm {
  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
  * it. */
 #define XBOX_TIB_MAIN       0x00004000
-extern RECOMP_TLS uint32_t g_fs_base;
+#if !defined(RECOMP_GENERATED_CODE)
+#  ifndef g_eax
+#    define g_eax             (recomp_cpu_ptr()->eax)
+#    define g_ecx             (recomp_cpu_ptr()->ecx)
+#    define g_edx             (recomp_cpu_ptr()->edx)
+#    define g_esp             (recomp_cpu_ptr()->esp)
+#    define g_ebx             (recomp_cpu_ptr()->ebx)
+#    define g_esi             (recomp_cpu_ptr()->esi)
+#    define g_edi             (recomp_cpu_ptr()->edi)
+#    define g_ebp             (recomp_cpu_ptr()->ebp)
+#    define g_seh_ebp         (recomp_cpu_ptr()->seh_ebp)
+#    define g_fs_base         (recomp_cpu_ptr()->fs_base)
+#    define g_df              (recomp_cpu_ptr()->df)
+#    define g_fp_top          (recomp_cpu_ptr()->fp_top)
+#    define g_fp_cmp          (recomp_cpu_ptr()->fp_cmp)
+#    define g_fp_control_word (recomp_cpu_ptr()->fp_control_word)
+#    define g_fp_cc           (recomp_cpu_ptr()->fp_cc)
+#    define g_fp_stack        (recomp_cpu_ptr()->fp_stack)
+#    define g_xmm0            (recomp_cpu_ptr()->xmm[0])
+#    define g_xmm1            (recomp_cpu_ptr()->xmm[1])
+#    define g_xmm2            (recomp_cpu_ptr()->xmm[2])
+#    define g_xmm3            (recomp_cpu_ptr()->xmm[3])
+#    define g_xmm4            (recomp_cpu_ptr()->xmm[4])
+#    define g_xmm5            (recomp_cpu_ptr()->xmm[5])
+#    define g_xmm6            (recomp_cpu_ptr()->xmm[6])
+#    define g_xmm7            (recomp_cpu_ptr()->xmm[7])
+#    define g_mm0             (recomp_cpu_ptr()->mm[0])
+#    define g_mm1             (recomp_cpu_ptr()->mm[1])
+#    define g_mm2             (recomp_cpu_ptr()->mm[2])
+#    define g_mm3             (recomp_cpu_ptr()->mm[3])
+#    define g_mm4             (recomp_cpu_ptr()->mm[4])
+#    define g_mm5             (recomp_cpu_ptr()->mm[5])
+#    define g_mm6             (recomp_cpu_ptr()->mm[6])
+#    define g_mm7             (recomp_cpu_ptr()->mm[7])
+#  endif
+#endif
 #define XBOX_FS_BASE        g_fs_base
 
 #define XBOX_STACK_BASE     0x00780000

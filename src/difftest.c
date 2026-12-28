@@ -34,9 +34,7 @@
 
 extern size_t xbox_GetMappedSize(void);   /* RAM bytes (64 MB retail) */
 
-/* recomp_types.h declares the MMX registers only for generated code; they are
- * 8-byte thread-local unions in the runtime, read here as their 64 bits. */
-extern RECOMP_TLS uint64_t g_mm0, g_mm1, g_mm2, g_mm3, g_mm4, g_mm5, g_mm6, g_mm7;
+/* Guest registers (including g_mm0..g_mm7) come from recomp_types.h (RecompCpu). */
 
 #define CONTIG_VA   0x80000000u
 #define CONTIG_SIZE (64u * 1024u * 1024u)
@@ -236,7 +234,7 @@ void mc3_difftest_capture(const char *phase, uint32_t func, long call_index)
     put32(f, (uint32_t)g_fp_control_word);
     fwrite(g_fp_stack, sizeof(double), 8, f);
     {
-        uint64_t mm[8] = { g_mm0, g_mm1, g_mm2, g_mm3, g_mm4, g_mm5, g_mm6, g_mm7 };
+        uint64_t mm[8] = { g_mm0.q, g_mm1.q, g_mm2.q, g_mm3.q, g_mm4.q, g_mm5.q, g_mm6.q, g_mm7.q };
         fwrite(mm, 8, 8, f);
     }
     {

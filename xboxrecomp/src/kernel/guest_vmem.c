@@ -3,7 +3,11 @@
 #include <string.h>
 #include <stdio.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+extern __attribute__((visibility("hidden"))) ptrdiff_t g_xbox_mem_offset;
+#else
 extern ptrdiff_t g_xbox_mem_offset;
+#endif
 
 /* Real Xbox user-mode address space ends at 0x7FFEFFFF (kernel/system
  * reserve everything from 0x7FFF0000 up). Round the ceiling down to a

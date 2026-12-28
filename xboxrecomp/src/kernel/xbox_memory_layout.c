@@ -1444,6 +1444,9 @@ static void xbox_Nv2aAckStart(void)
 static void *g_kernel_memory = NULL;
 
 /* Global offset accessible by recompiled code (via recomp_types.h) */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
 ptrdiff_t g_xbox_mem_offset = 0;
 
 /* Set once xbox_MemoryLayoutInit successfully reserves real host memory
@@ -1468,19 +1471,22 @@ uint32_t g_xbox_image_hi = 0;
 uint32_t g_xbox_code_lo = 0;
 uint32_t g_xbox_code_hi = 0;
 
-/* Global registers for recompiled code (via recomp_types.h) */
-/* Each guest thread's TIB. The first thread uses the one the loader built;
- * a spawned thread gets its own from xbox_AllocThreadTib(). */
-RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+/* Packed per-thread guest CPU register file (see xbox_memory_layout.h).
+ * Keep natural 16-byte alignment so .tls.align stays 16 (matching libnx). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+RECOMP_TLS RecompCpu g_recomp_cpu = {
+    .fs_base = XBOX_TIB_MAIN,
+    .fp_control_word = 0x037Fu,
+    .fp_cc = 0x4000u,
+};
 
 /* The shape of the TLS block the loader built, so a new thread can be
  * given one just like it: where the initialised image data starts, how
  * big the block is, and how big the per-thread structure slot 0 points
  * at is. Zero total means the image had no TLS directory. */
 static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
-
-RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
-RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
 
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
@@ -1541,25 +1547,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
 }
 #endif
 
-/* SEH frame pointer bridge (see recomp_types.h for explanation) */
-RECOMP_TLS uint32_t g_seh_ebp = 0;
-RECOMP_TLS double g_fp_stack[8];
-RECOMP_TLS int g_fp_top = 0;
-
 /* Set once at startup. The generated code reads it at the ret of every
  * --force-return function, so it has to be cheap and it has to default to
  * off: a build carrying forced functions behaves normally until the
  * variable is set. */
 int g_force_return = 0;
-/* x87 control and status. The reset default masks every exception and
- * rounds to nearest, which is what the CRT expects before _control87. */
-RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
-RECOMP_TLS int g_fp_cmp = 0;
-RECOMP_TLS uint16_t g_fp_cc = 0x4000;
-
-/* Defined below, with the other guest registers. */
-extern RECOMP_TLS uint32_t g_ebp;
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
 
 /* ---- non-local jumps ---------------------------------------------------
  *
@@ -1577,12 +1569,16 @@ typedef struct {
     jmp_buf  native;
 } recomp_jmp_slot;
 
-static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
-static RECOMP_TLS int             s_jmp_used;
+static RECOMP_TLS recomp_jmp_slot *s_jmp;
+static RECOMP_TLS int              s_jmp_used;
 
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
 {
     int i;
+    if (!s_jmp) {
+        s_jmp = (recomp_jmp_slot *)calloc(RECOMP_JMPBUF_SLOTS, sizeof(recomp_jmp_slot));
+        if (!s_jmp) return NULL;
+    }
 
     for (i = 0; i < s_jmp_used; i++)
         if (s_jmp[i].buf_va == buf_va)
@@ -1597,6 +1593,7 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
 {
     const uint8_t *mem = (const uint8_t *)g_memory_offset;
     int i;
+    if (!s_jmp) return 0;
 
     for (i = s_jmp_used - 1; i >= 0; i--) {
         if (s_jmp[i].buf_va != buf_va)
@@ -2087,23 +2084,8 @@ void xbox_WatchdogStart(void)
         CloseHandle(h);
 }
 
-/* SSE. 128 bits of architectural state, per-thread like the rest. */
-RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
-RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
-RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
-RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
-/* Last frame established by `mov ebp, esp`. Read by frameless functions
- * that address their caller's frame through ebp. */
-RECOMP_TLS uint32_t g_ebp = 0;
-
-/* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
- * ABI's resting state and what almost every one of them does -- so this is
- * almost always 0 and costs a predictable branch. The exceptions are the ones
- * that matter: MSVC's strrchr/wcsrchr scan backwards from the terminator with
- * `std; repne scasb`, and memmove goes backwards when its regions overlap the
- * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
- * in different lifted bodies of the same guest routine. */
-RECOMP_TLS int g_df = 0;
+/* Guest CPU registers (g_eax..g_edi, g_ebp, g_df, g_fp_*, g_mm*, g_xmm*)
+ * now live in packed RECOMP_TLS RecompCpu g_recomp_cpu above. */
 
 /* ICALL trace ring buffer */
 volatile uint32_t g_icall_trace[16] = {0};

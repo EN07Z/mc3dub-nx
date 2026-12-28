@@ -204,6 +204,21 @@ else()
     set(MC3_GEN_OPT "-O1" CACHE STRING "Optimisation for the lifted code")
 endif()
 set(MC3_GEN_FLAGS "${MC3_GEN_OPT};-w;-fno-strict-aliasing;-fwrapv")
+if(NINTENDO_SWITCH)
+    # Cortex-A57 Core 0 optimizations for lifted Xbox code:
+    # - RECOMP_MEM_VOLATILE=: allow register caching/CSE/LICM/NEON loads on guest RAM
+    #   (RECOMP_SPIN_HINT carries a compiler memory barrier; MMIO_RD/WR stays volatile).
+    # - -fvisibility=hidden: eliminate GOT double-indirection under -fPIE.
+    # - -fno-math-errno/-fno-trapping-math: single-insn hardware fsqrt/frint*.
+    # - -fomit-frame-pointer: free x29 and drop mov x29, sp across 21k functions.
+    list(APPEND MC3_GEN_FLAGS
+        "-DRECOMP_MEM_VOLATILE="
+        "-fvisibility=hidden"
+        "-fno-math-errno"
+        "-fno-trapping-math"
+        "-fomit-frame-pointer"
+    )
+endif()
 # Debug info for the lifted C is gigabytes per build tree. Off by default:
 # backtraces and gdb breakpoints still name every sub_XXXXXXXX (symbols stay);
 # turn it on to step through lifted C line by line.

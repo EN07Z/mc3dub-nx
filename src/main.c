@@ -86,10 +86,12 @@ void switch_raise_thread(void);
 #  define MC3_DEFAULT_SAVE_DIR NULL
 #endif
 
-/* Guest registers: thread-local in the runtime, so declared with RECOMP_TLS. */
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
-extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+/* Guest registers come from xbox_memory_layout.h (RecompCpu). */
+#if defined(__GNUC__) || defined(__clang__)
+extern __attribute__((visibility("hidden"))) ptrdiff_t g_xbox_mem_offset;
+#else
 extern ptrdiff_t g_xbox_mem_offset;
+#endif
 extern volatile uint32_t g_icall_trace[16];
 extern volatile uint32_t g_icall_trace_idx;
 
@@ -851,6 +853,11 @@ static int game_main(void)
 #endif
 
     printf("Starting guest at 0x%08X (esp=0x%08X)\n", MC3_XBE_ENTRY_POINT, g_esp);
+#if defined(__SWITCH__) && defined(__aarch64__)
+    fprintf(stderr, "  [NX] RecompCpu inline TLS check: %s (cpu=%p, &g=%p)\n",
+            recomp_cpu_ptr() == &g_recomp_cpu ? "OK" : "MISMATCH!",
+            (void *)recomp_cpu_ptr(), (void *)&g_recomp_cpu);
+#endif
     xbox_gil_mark_main();   /* the frame-rate thread (RECOMP_GIL_EAGER) */
     xbox_gil_enter();       /* one guest thread runs lifted code at a time */
     xbe_entry_point();

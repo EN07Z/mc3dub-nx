@@ -136,6 +136,12 @@ static uint32_t fence_cas(uint32_t va, uint32_t expect, uint32_t want)
     return expect;                            /* the value found */
 }
 
+#ifdef __SWITCH__
+extern void svcSleepThread(int64_t nano);
+extern int  xbox_gil_suspend(void);
+extern void xbox_gil_resume(int depth);
+#endif
+
 static void fence_spin_hook(void)
 {
     uint32_t gpu;
@@ -149,8 +155,25 @@ static void fence_spin_hook(void)
         return;
     }
     gpu = __atomic_load_n((uint32_t *)((uintptr_t)s_fence_sem_va + g_xbox_mem_offset), __ATOMIC_SEQ_CST);
-    if (gpu == t_fence_target || (int32_t)(gpu - t_fence_target) < 0)
-        return;                                /* not there yet, or exact */
+    if (gpu == t_fence_target)
+        return;
+    if ((int32_t)(gpu - t_fence_target) < 0) {
+#ifdef __SWITCH__
+        /* GPU/vblank has not reached the fence yet: suspend the GIL and sleep
+         * 200 us instead of hammering 180k GIL lock/unlocks/sec on Core 0. */
+        static int s_sleep = -1;
+        if (s_sleep < 0) {
+            const char *e = getenv("MC3_FENCE_SLEEP");
+            s_sleep = !(e && e[0] == '0');
+        }
+        if (s_sleep) {
+            int d = xbox_gil_suspend();
+            svcSleepThread(200000);
+            xbox_gil_resume(d);
+        }
+#endif
+        return;                                /* not there yet */
+    }
     if (fence_cas(s_fence_sem_va, gpu, t_fence_target) == gpu) {
         static int logged;
         t_fence_saved = gpu;
@@ -163,12 +186,18 @@ static void fence_spin_hook(void)
 
 extern void sub_004165A0_gen(void);
 extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
+extern int xbox_gil_is_main(void);
 void sub_004165A0(void)
 {
     static uint32_t sem_va;
     static int fix = -1;
+    static int perf_on = -1;
+    static uint64_t s_last_exit_ns, s_win_start_ns, s_work_ns, s_wait_ns;
+    static uint32_t s_frames;
     uint32_t save_target = t_fence_target, save_saved = t_fence_saved;
     int save_fixed = t_fence_fixed;
+    int do_perf;
+    uint64_t t_enter = 0;
 
     if (!sem_va) {
         uint32_t device = MEM32(0x00422D78u);
@@ -185,20 +214,51 @@ void sub_004165A0(void)
         const char *e = getenv("MC3_FENCE_FIX");
         fix = !(e && e[0] == '0');
     }
+    if (perf_on < 0)
+        perf_on = (getenv("MC3_PERF") != NULL);
+    do_perf = perf_on && !save_target && xbox_gil_is_main();
+    if (do_perf) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t_enter = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (s_last_exit_ns && t_enter > s_last_exit_ns && (t_enter - s_last_exit_ns) < 500000000ull)
+            s_work_ns += (t_enter - s_last_exit_ns);
+        if (!s_win_start_ns) s_win_start_ns = t_enter;
+    }
     if (!fix || !s_fence_sem_va) {
         sub_004165A0_gen();
-        return;
+    } else {
+        t_fence_target = MEM32(g_esp + 4);         /* (time, flags), stdcall */
+        t_fence_fixed = 0;
+        recomp_set_spin_hook(fence_spin_hook);
+        sub_004165A0_gen();
+        if (t_fence_fixed)
+            fence_cas(s_fence_sem_va, t_fence_target, t_fence_saved);
+        t_fence_target = save_target;
+        t_fence_saved = save_saved;
+        t_fence_fixed = save_fixed;
+        recomp_set_spin_hook(save_target ? fence_spin_hook : NULL);
     }
-    t_fence_target = MEM32(g_esp + 4);         /* (time, flags), stdcall */
-    t_fence_fixed = 0;
-    recomp_set_spin_hook(fence_spin_hook);
-    sub_004165A0_gen();
-    if (t_fence_fixed)
-        fence_cas(s_fence_sem_va, t_fence_target, t_fence_saved);
-    t_fence_target = save_target;
-    t_fence_saved = save_saved;
-    t_fence_fixed = save_fixed;
-    recomp_set_spin_hook(save_target ? fence_spin_hook : NULL);
+    if (do_perf) {
+        struct timespec ts;
+        uint64_t t_exit;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        t_exit = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (t_exit > t_enter) s_wait_ns += (t_exit - t_enter);
+        s_last_exit_ns = t_exit;
+        s_frames++;
+        if (t_exit - s_win_start_ns >= 5000000000ull && s_frames > 0) {
+            fprintf(stderr, "[perf] Core0 main frame: work=%.2f ms/f wait=%.2f ms/f total=%.2f ms/f (n=%u)\n",
+                    (double)s_work_ns / 1e6 / s_frames,
+                    (double)s_wait_ns / 1e6 / s_frames,
+                    (double)(s_work_ns + s_wait_ns) / 1e6 / s_frames,
+                    s_frames);
+            s_win_start_ns = t_exit;
+            s_work_ns = 0;
+            s_wait_ns = 0;
+            s_frames = 0;
+        }
+    }
 }
 
 /* ── Differential tests (src/difftest.c, tools/difftest.py) ── */

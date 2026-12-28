@@ -169,6 +169,11 @@
 # shaking on RACE OVER).
 #MC3_MAX_DT=0.042
 
+# Sleep briefly (200 us) with the guest lock released while Core 0 waits for
+# the GPU fence/vblank, instead of busy-spinning the guest lock (default 1 on
+# Switch; set 0 to restore busy-spin polling for comparison).
+#MC3_FENCE_SLEEP=1
+
 # Audio thread above the system priority (0 = leave it at 59).
 #RECOMP_NX_AUDIO_PRIO=1
 
