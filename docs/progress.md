@@ -77,11 +77,36 @@
   - Visually inspected screenshots: **`rockstar.bik` (ROCKSTAR GAMES)**, **`sdlogo.bik` (ROCKSTAR SAN DIEGO)**, and **`mc3intro.bik` (DUB / KÖNIG / 3-panel garage)** all render **right-side up, sharp, in full color** at 30.0 fps in Ryujinx (not a console speed comparison).
   - Noted minor remaining cosmetic item: faint stray 1-pixel white dots on a few dark high-contrast edges of `mc3intro.bik` (`fs_movie_yuv` / `fs_present_fxaa` — check with `MC3_MOVIE_HD=0` and `RECOMP_GL_FXAA=0`).
 
+### Step 7: Fix Post-Intro Solid Color, Black Screen & Missing 3D Geometry (`r4-deko3d-playable`)
+- **Automated intro skip + multi-pass shader capture (`r4_skip1` → `r4_skip6`, `r4_race1`)**:
+  - `r4_skip1` skipped into title/menus/tutorials and logged **35 new missing shaders** (`81,900` B -> solid magenta fallback). Compiled into `mc3dub.dkpk` (**50/50 DKSH modules**, 106.0 KiB, 0 failures).
+  - `r4_skip2` eliminated all magenta but hit a post-intro black screen and offscreen surface resizing (`0x82FE2000`: `512x512 → 512x280 → 512x112`).
+- **Fixed 6 core 3D rendering bugs (`dk_surf.{h,c}`, `dk_tex.{h,c}`, `nv2a_dk.c`)**:
+  1. **Surface VA aliasing (`dk_surf.{h,c}`)**: look up color & depth surfaces by `va` alone (matching `nv2a_gl.c`), grow `DkImage` only when `pw > alloc_pw || ph > alloc_ph`, and keep `vw/vh/pw/ph` updated on reuse.
+  2. **`g_dk.last_surf` guard (`nv2a_dk.c`)**: only update `last_surf` on screen-sized targets (`w >= 640 && h >= 400`) so `64x64` / `512x112` scratch targets are never presented by `dk_flip()`.
+  3. **`rt_scale()` & RT barrier (`dk_tex.{h,c}`, `nv2a_dk.c`)**: compute `is_lin ? (1/w, 1/h) : (1, 1)` from the texture stage's actual format/rect before multiplying by `rt_scale()`, and emit `DkBarrier_Fragments | DkInvalidateFlags_Image` before sampling a rendered `DkSurf`.
+  4. **`SET_SURFACE_CLIP` scissor (`nv2a_dk.c`)**: ported `surface_scissor()` from `nv2a_gl.c:3844`.
+  5. **Paletted `0x0B` (`SZ_I8_A8R8G8B8`) decode + `pal_va` hashing (`dk_tex.c`)**: ported swizzled indexed-palette decoding from `nv2a_gl.c:1009` and bumped `DK_TEX_SLOTS` 1024→1536.
+  6. **Upload-ring exhaustion (`drop=59535` → `drop=0`!) (`nv2a_dk.c`)**:
+     - Added **`stride=0` hardware constant broadcast** for absent attributes (16 B instead of `vertex_count * 16`).
+     - Added **interleaved-VBO attribute sharing** within each draw (avoided uploading the same interleaved buffer 5–8×).
+     - Added a **512-entry per-slot `(vtx_epoch, ptr, stride, bytes)` cache** for instanced/multi-pass draws.
+     - Raised `DK_UPLOAD_MEM_SZ` 32→96 MiB (32 MiB/slot) and added `up=%uK/%uK drop=%u` to `[perf] GL DK`.
+     - Result: peak upload dropped from overflowing `>22 MiB` (`59,535` dropped draws/5s, floating buildings!) down to **`8.3–10.9 MiB / 32 MiB` with `drop=0` across all frames!**
+- **Captured 3D city & garage shaders (`r4_skip3`)**:
+  - `r4_skip3` logged **37 new 3D shaders** (`86,580` B). Compiled all captured `progcache_missing.bin`s into `mc3dub.dkpk` (**87/87 DKSH modules, 189.8 KiB, 0 failures**).
+- **Verified in Ryujinx (`r4_skip6`, 110s & `r4_race1`, 135s)**:
+  - **Zero** Mesa/EGL/GL/`drm_nouveau` symbols linked (`aarch64-none-elf-nm`).
+  - **Zero** compiler warnings, **zero** `[DK-DBG]` errors, **zero** `[CRASH]`, **zero** image-pool OOMs, **zero** upload-ring drops (`drop=0`), **0 missing shaders** (`sh=80/87`, `miss=0`, `code=158K/16383K`).
+  - Visually verified screenshots across the full boot→garage flow: `rockstar.bik`, `sdlogo.bik`, `mc3intro.bik`, title screen (`DOLBY DIGITAL` + `R*` spinner), full 3D San Diego flythrough (`FAT JOE`, `PARKING` neon, skyscrapers, motel, brick apartments, trees, road), tutorials (`69 Charger`, Oscar), and full 3D DUB Shop Garage (Scion tC, Oscar's R34, UI menu, `$6,000`, song titles).
+  - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r4-deko3d-playable\` (`mcdub3remix-nx-eur.nro`, 87-module `shaders\mc3dub.dkpk`, env files, and `debug\mcdub3remix-nx-eur.elf`).
+  - Confirmed `RECOMP_GL_SHARPEN=0` did not remove the ~10–20 faint 1-pixel white specks in dark shadows (`r4_race1/shot_90s.png`), isolating them away from CAS sharpen (likely `fs_present_fxaa` edge search or `uam` 1.1.0).
+
 ### Next Steps
-- Test `build\r3-deko3d-fix\` on real Switch hardware (title takeover, Hold R on a game); if it still crashes, resolve `[CRASH] exception ... elf +0x...` from `mcdub3remix_log.txt` against `build\r3-deko3d-fix\debug\mcdub3remix-nx-eur.elf`.
-- Isolate and eliminate the faint 1-pixel white dots on `mc3intro.bik` (`MC3_MOVIE_HD=0` / `RECOMP_GL_FXAA=0`).
-- Extended playthrough (menus, flythrough, garage, races, rain, career loading, headlights) to capture all game `ProgRec`s into `progcache_missing.bin` and rebuild `mc3dub.dkpk`.
-- Build GL comparison NRO (`GL=1`) and diff boot/movie/menu/race/headlight frames side-by-side via RenderDoc (`tools/rdc_run.ps1`).
-- Complete remaining `nv2a_dk` parity items: mipmap chain generation, `hd_pack` background upload hook, `RECOMP_GL_UI_SCALE` pass invocation, `RECOMP_GL_THREAD` async queue, `RECOMP_GL_DUMP` / F12 frame dumps, cube-map 6-face uploads, `dk_surf` surface reuse/eviction, and remove `MC3_VULKAN` from Switch build options once Deko3D parity is signed off.
-- Package NRO + `shaders/mc3dub.dkpk` + `renut.toml`-style settings file + test notes (+ web installer once gameplay is validated) and measure real console FPS with `MC3_PERF`.
+- Test `build\r4-deko3d-playable\` on real Switch hardware (title takeover, Hold R on a game); if new areas (open-world driving, rain, races, headlights) log missing shaders to `progcache_missing.bin`, recompile `mc3dub.dkpk` and update the pack.
+- If real hardware crashes, resolve `[CRASH] exception ... elf +0x...` from `mcdub3remix_log.txt` against `build\r4-deko3d-playable\debug\mcdub3remix-nx-eur.elf`.
+- Isolate the remaining faint 1-pixel white specks in dark shadows (`RECOMP_GL_FXAA=0` test / RenderDoc pixel check).
+- Build GL comparison NRO (`GL=1`) and diff menus/flythrough/garage/races/headlights side-by-side via RenderDoc (`tools/rdc_run.ps1`).
+- Complete remaining `nv2a_dk` parity items: mipmap chain generation, `hd_pack` background upload hook, `RECOMP_GL_UI_SCALE` pass invocation, `RECOMP_GL_THREAD` async queue, `RECOMP_GL_DUMP` / F12 frame dumps, cube-map 6-face uploads, and remove `MC3_VULKAN` from Switch build options once Deko3D parity is signed off.
+- Package final NRO + `shaders/mc3dub.dkpk` + `renut.toml`-style settings file + test notes (+ web installer) and measure real console FPS with `MC3_PERF`.
 

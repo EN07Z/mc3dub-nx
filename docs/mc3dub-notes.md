@@ -94,12 +94,14 @@ All release builds go under `C:\Users\Aykhan\Documents\recomps\mc3dub\build\<rel
 - `build\r1-deko3d\` — initial native Deko3D NRO + 15-module `mc3dub.dkpk`
 - `build\r2-deko3d-hardened\` — hardened Deko3D build with reference-port fixes
 - `build\r3-deko3d-fix\` — fixes black screen on Ryujinx (`NV097` offsets, `u_alpha_ref`, 37.5 MiB/s `img_pool` leak, `DkCopyBuf::rowLength` bytes bug, `fmt=0x1E` movie alpha, CAS sharpen formula, Y-orientation) + real-Switch crash guards (`debug\mcdub3remix-nx-eur.elf` included)
+- `build\r4-deko3d-playable\` — **87-module `mc3dub.dkpk` (189.8 KiB)** + post-intro 3D rendering fixes (surface VA aliasing, `last_surf` screen-size guard, `rt_scale()` + RT barrier, `SET_SURFACE_CLIP` scissor, paletted `0x0B` decode, `stride=0` constant attrs, interleaved-VBO sharing, `vtx_epoch` cache, 96 MiB upload ring -> **`drop=0`**) + `debug\mcdub3remix-nx-eur.elf`
 
 ## Known Open Items / Console Checks
 
-- `r3-deko3d-fix` verified visually in Ryujinx (`r3_cap8`): `rockstar.bik`, `sdlogo.bik`, and `mc3intro.bik` render right-side up, sharp, and in full color with **0 missing shaders** (`15/15` DKSH modules, 32.5 KiB), **0 `[DK-DBG]` errors**, and **0 image-pool OOMs**.
-- Minor cosmetic item: faint 1-pixel white dots on a few dark high-contrast edges of `mc3intro.bik` (`fs_movie_yuv` / `fs_present_fxaa`, not present on `rockstar.bik` or `sdlogo.bik`).
-- Test `r3-deko3d-fix` on real Switch hardware (title takeover mode); if a crash occurs, provide `mcdub3remix_log.txt` for `addr2line` against `build\r3-deko3d-fix\debug\mcdub3remix-nx-eur.elf`.
+- `r4-deko3d-playable` verified visually in Ryujinx (`r4_skip6`, `r4_race1`): logos, intro, title screen, 3D San Diego flythrough, tutorials, and 3D DUB Shop Garage render cleanly with **0 missing shaders** (`80/87` loaded, `158K/16383K` code), **0 dropped draws** (`up=8.3-10.9 MiB/32 MiB`), **0 `[DK-DBG]` errors**, and **0 image-pool OOMs**.
+- Minor cosmetic item: ~10–20 faint 1-pixel white specks in dark shadows persist with `RECOMP_GL_SHARPEN=0` (not CAS sharpen; likely `fs_present_fxaa` or `uam` 1.1.0).
+- Test `r4-deko3d-playable` on real Switch hardware (title takeover mode); if a crash occurs, provide `mcdub3remix_log.txt` for `addr2line` against `build\r4-deko3d-playable\debug\mcdub3remix-nx-eur.elf`.
+- Extended driving/race playthrough needed to capture any remaining race/rain/headlight `ProgRec`s into `mc3dub.dkpk` (append `progcache_missing.bin` and rerun `tools/dk_shaders.py`).
 - Note on `uam` 1.1.0 & `DkCopyBuf`: `DkCopyBuf::rowLength` is in **bytes** (`0` = tightly packed), not texels.
 - Extended playthrough needed to capture all menu/garage/race/rain/headlight `ProgRec`s into `mc3dub.dkpk`.
 - Console hardware FPS & GPU time via `MC3_PERF` (emulator numbers are never used to compare speed).

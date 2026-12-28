@@ -150,7 +150,7 @@ typedef struct {
     uint32_t  id;
 } DkSampSlot;
 
-#define DK_TEX_SLOTS 1024u
+#define DK_TEX_SLOTS 1536u
 
 struct DkTexCache {
     DkDevice           dev;
@@ -354,7 +354,56 @@ void dk_tex_ensure_uploaded(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up)
 
 /* Sample a sparse content hash across guest texture bytes so animations and
  * overwritten scratch buffers invalidate cleanly without hashing megabytes. */
-static uint64_t hash_guest_tex(uint32_t va, uint32_t w, uint32_t h, uint32_t fmt)
+static int dk_decode_indexed(uint32_t va, uint32_t pal_va, uint32_t pal_reg,
+                             uint32_t w, uint32_t h, uint32_t *out)
+{
+    const uint8_t *mem;
+    const uint8_t *idx;
+    uint32_t entries, x, y;
+    static uint32_t swz_x[4096], swz_y[4096];
+    uint32_t bit = 1u, mx = w - 1u, my = h - 1u;
+    uint32_t sh = 0;
+
+    if (!g_xbox_mem_offset || !va || !pal_va || !(pal_reg & ~0x3Fu))
+        return 0;
+    if (w == 0 || h == 0 || w > 4096 || h > 4096)
+        return 0;
+    /* Power-of-2 Morton swizzle LUT (matching nv2a_gl.c decode_indexed). */
+    for (x = 0; x < w; x++) swz_x[x] = 0;
+    for (y = 0; y < h; y++) swz_y[y] = 0;
+    while (mx || my) {
+        if (mx) {
+            for (x = 0; x < w; x++)
+                swz_x[x] |= ((x & bit) ? 1u : 0u) << sh;
+            sh++;
+            mx >>= 1;
+        }
+        if (my) {
+            for (y = 0; y < h; y++)
+                swz_y[y] |= ((y & bit) ? 1u : 0u) << sh;
+            sh++;
+            my >>= 1;
+        }
+        bit <<= 1;
+    }
+
+    mem = (const uint8_t *)g_xbox_mem_offset;
+    idx = mem + va;
+    entries = 256u >> ((pal_reg >> 2) & 3u);
+    for (y = 0; y < h; y++) {
+        uint32_t sy = swz_y[y];
+        for (x = 0; x < w; x++) {
+            uint32_t pi = idx[swz_x[x] | sy];
+            uint32_t c;
+            if (pi >= entries) pi = 0;
+            memcpy(&c, mem + pal_va + pi * 4u, 4);
+            out[y * w + x] = c;
+        }
+    }
+    return 1;
+}
+
+static uint64_t hash_guest_tex(uint32_t va, uint32_t pal_va, uint32_t w, uint32_t h, uint32_t fmt)
 {
     const uint8_t *base;
     uint64_t hash = DK_FNV64_BASIS;
@@ -363,20 +412,25 @@ static uint64_t hash_guest_tex(uint32_t va, uint32_t w, uint32_t h, uint32_t fmt
 
     if (!va || !g_xbox_mem_offset)
         return 0;
-    /* DXT formats are 0.5 or 1 byte/pixel; uncompressed 2..4 bytes/pixel. */
+    /* DXT formats are 0.5 or 1 byte/pixel; 0x0B/0x00/0x01/0x19 are 1 byte/pixel. */
     if (fmt == 0x0C) est = (w * h) / 2;
-    else if (fmt == 0x0E || fmt == 0x0F) est = w * h;
+    else if (fmt == 0x0E || fmt == 0x0F || fmt == 0x0B || fmt == 0x00 || fmt == 0x01 || fmt == 0x19) est = w * h;
     else est = w * h * 4;
     if (est < 16) est = 16;
     if (est > (4u << 20)) est = (4u << 20);
 
     base = (const uint8_t *)((uintptr_t)g_xbox_mem_offset + va);
     if (est <= 4096) {
-        return dk_fnv1a64(hash, base, est);
+        hash = dk_fnv1a64(hash, base, est);
+    } else {
+        step = est / 64u;
+        for (i = 0; i < 64u; i++)
+            hash = dk_fnv1a64(hash, base + i * step, 16);
     }
-    step = est / 64u;
-    for (i = 0; i < 64u; i++)
-        hash = dk_fnv1a64(hash, base + i * step, 16);
+    if (fmt == 0x0B && pal_va) {
+        const uint8_t *pal = (const uint8_t *)((uintptr_t)g_xbox_mem_offset + pal_va);
+        hash = dk_fnv1a64(hash, pal, 1024);
+    }
     return hash;
 }
 
@@ -412,6 +466,21 @@ static int dk_tex_size_from_format(uint32_t color)
     default:
         return 1;
     }
+}
+
+int dk_tex_stage_info(const uint32_t *r, int st, uint32_t *out_w, uint32_t *out_h, int *out_is_lin)
+{
+    uint32_t base = (0x1B00u + (uint32_t)st * 0x40u) / 4u;
+    uint32_t fmt_reg = r[base + 1];
+    uint32_t rect_reg = r[base + 7];
+    uint32_t fmt = (fmt_reg >> 8) & 0xFFu;
+    int is_lin = !dk_tex_size_from_format(fmt);
+    uint32_t w = is_lin ? (rect_reg >> 16) : nv_tex_dim(fmt_reg, 20, 0);
+    uint32_t h = is_lin ? (rect_reg & 0xFFFFu) : nv_tex_dim(fmt_reg, 24, 0);
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    if (out_is_lin) *out_is_lin = is_lin;
+    return (w > 0 && h > 0 && w <= 4096 && h <= 4096);
 }
 
 DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
@@ -474,7 +543,7 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
                                  levels > 1 ? aniso : 1.0f,
                                  levels > 1 ? lod_bias : 0.0f);
 
-    hash = hash_guest_tex(tex_va, w, h, fmt);
+    hash = hash_guest_tex(tex_va, pal_va, w, h, fmt);
 
     /* First check for exact cache hit (unchanged contents). */
     for (i = 0; i < tc->entry_count; i++) {
@@ -585,7 +654,10 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
                 nt.color = fmt;
                 nt.addr_u = addr_reg & 0xFu;
                 nt.addr_v = (addr_reg >> 8) & 0xFu;
-                if (nv2a_backend_decode_texture(&nt, argb)) {
+                int dec_ok = (fmt == 0x0Bu)
+                    ? dk_decode_indexed(tex_va, pal_va, r[base + 8], w, h, argb)
+                    : nv2a_backend_decode_texture(&nt, argb);
+                if (dec_ok) {
                     if (dk_tex_upload_rgba(cb, up, &slot->view, argb, w, h, w * 4u))
                         tc->transfers_dirty = 1;
                 }

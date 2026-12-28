@@ -49,7 +49,7 @@
 #define DK_CODE_MEM_SZ   (16u << 20)   /* 16 MiB shader code block */
 #define DK_DESC_MEM_SZ   (256u << 10)  /* 256 KiB image+sampler descriptor sets */
 #define DK_CMD_MEM_SZ    (12u << 20)   /* 12 MiB command memory (4 MiB / frame) */
-#define DK_UPLOAD_MEM_SZ (32u << 20)   /* 32 MiB streaming/staging ring */
+#define DK_UPLOAD_MEM_SZ (96u << 20)   /* 96 MiB streaming/staging ring (32 MiB / slot) */
 #define DK_IMG_POOL_SZ   (192u << 20)  /* 192 MiB GPU image pool (safe for hardware) */
 #define DK_FB_W          1280u
 #define DK_FB_H          720u
@@ -142,6 +142,17 @@ static struct {
     /* Last shown surface for present */
     DkSurf        *last_surf;
 
+    /* Per-frame upload dedup cache (keyed by vtx_epoch + guest ptr + size). */
+    struct {
+        uint32_t       epoch;
+        const uint8_t *ptr;
+        uint32_t       stride;
+        uint32_t       bytes;
+        DkGpuAddr      gpu;
+    } vcache[512];
+    uint32_t       vcache_used;
+    uint32_t       vcache_epoch;
+
     /* Stats */
     volatile uint32_t stat_frames;
     uint32_t          stat_draws;
@@ -150,6 +161,8 @@ static struct {
     uint32_t          stat_sgn_draws;
     uint32_t          stat_cz_loads;
     uint32_t          stat_zconv;
+    uint32_t          stat_up_peak;
+    uint32_t          stat_up_drops;
 } g_dk;
 
 /* Movie YUV frame staging (written by Bink decode thread, read by render thread). */
@@ -287,6 +300,7 @@ static void cmdbuf_begin_frame(void)
     g_dk.cmd_used[g_dk.slot] = first_sz;
     g_dk.cmd_overflow_used[g_dk.slot] = 0;
     dk_upload_begin_slot(&g_dk.upload, g_dk.slot);
+    g_dk.vcache_used = 0;
     dk_tex_bind_sets(g_dk.tex, g_dk.cb);
     dk_tex_ensure_uploaded(g_dk.tex, g_dk.cb, &g_dk.upload);
     g_dk.pending_render = 0;
@@ -776,7 +790,9 @@ static void dk_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         float cb = (float)(argb         & 0xFF) / 255.0f;
         float ca = (float)((argb >> 24) & 0xFF) / 255.0f;
         dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, cr, cg, cb, ca);
-        cs->drawn_seq = ++g_dk.surf.seq;
+        if (g_dk.upload.off > g_dk.stat_up_peak)
+        g_dk.stat_up_peak = g_dk.upload.off;
+    cs->drawn_seq = ++g_dk.surf.seq;
     }
     if ((flags & 0x3u) && zv) {
         float z = (float)(zstencil >> 8) / 16777215.0f;
@@ -785,7 +801,8 @@ static void dk_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
                                   (flags & 0x2u) ? 0xFF : 0x00, st);
     }
     g_dk.pending_render = 1;
-    g_dk.last_surf = cs;
+    if (cs->w >= 640u && cs->h >= 400u)
+        g_dk.last_surf = cs;
     g_dk.stat_clears++;
 }
 
@@ -890,6 +907,38 @@ static void fill_fs_ubo(const uint32_t *r, const float tscale[4][2], int sgn_pas
     u->u_sgn = sgn_pass;
 }
 
+static void dk_rt_scale(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh,
+                        uint32_t aa_sx, uint32_t aa_sy, float scale[2])
+{
+    uint32_t lw = sw / (aa_sx ? aa_sx : 1u), lh = sh / (aa_sy ? aa_sy : 1u);
+    if (w < lw) scale[0] *= (float)w / (float)lw;
+    if (h < lh) scale[1] *= (float)h / (float)lh;
+}
+
+static void dk_surface_scissor(const uint32_t *r, const DkSurf *s, DkScissor *sc)
+{
+    uint32_t ax = s->aa_sx ? s->aa_sx : 1u;
+    uint32_t ay = s->aa_sy ? s->aa_sy : 1u;
+    uint32_t x0 = (r[0x200 / 4] & 0xFFFFu) * ax;
+    uint32_t y0 = (r[0x204 / 4] & 0xFFFFu) * ay;
+    uint32_t x1 = x0 + (r[0x200 / 4] >> 16) * ax;
+    uint32_t y1 = y0 + (r[0x204 / 4] >> 16) * ay;
+    if (x1 > s->w) x1 = s->w;
+    if (y1 > s->h) y1 = s->h;
+    if (x1 <= x0 || y1 <= y0 || (x0 == 0 && y0 == 0 && x1 == s->w && y1 == s->h)) {
+        sc->x = 0; sc->y = 0; sc->width = s->pw; sc->height = s->ph;
+        return;
+    }
+    sc->x = (uint32_t)((float)x0 * (float)s->pw / (float)s->w + 0.5f);
+    sc->y = (uint32_t)((float)y0 * (float)s->ph / (float)s->h + 0.5f);
+    sc->width = (uint32_t)((float)x1 * (float)s->pw / (float)s->w + 0.5f) - sc->x;
+    sc->height = (uint32_t)((float)y1 * (float)s->ph / (float)s->h + 0.5f) - sc->y;
+    if (sc->x >= s->pw) sc->x = 0;
+    if (sc->y >= s->ph) sc->y = 0;
+    if (sc->width == 0 || sc->x + sc->width > s->pw) sc->width = s->pw - sc->x;
+    if (sc->height == 0 || sc->y + sc->height > s->ph) sc->height = s->ph - sc->y;
+}
+
 static void dk_draw_raw(const Nv2aRawBatch *b)
 {
     DkSurf *cs, *zs = NULL, *col_as_z;
@@ -953,16 +1002,32 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         {
             DkSurf *rt = dk_surf_find_by_va(&g_dk.surf, tva);
             if (rt && !rt->is_depth) {
+                uint32_t tw = 0, th = 0;
+                int is_lin = 0;
+                if (dk_tex_stage_info(b->regs, (int)i, &tw, &th, &is_lin)) {
+                    if (is_lin) {
+                        tscale[i][0] = 1.0f / (float)tw;
+                        tscale[i][1] = 1.0f / (float)th;
+                    }
+                    dk_rt_scale(tw, th, rt->w, rt->h, rt->aa_sx, rt->aa_sy, tscale[i]);
+                }
+                if (g_dk.pending_render)
+                    emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
                 tex_h[i] = dkMakeTextureHandle(rt->desc_id, dk_tex_default_sampler(g_dk.tex));
-                tscale[i][0] = 1.0f / (float)rt->w;
-                tscale[i][1] = 1.0f / (float)rt->h;
                 continue;
             }
             if (g_dk.ztex_on && rt && rt->is_depth) {
-                uint32_t zdesc = zconv_pass(rt, 0);
+                uint32_t tw = 0, th = 0, zdesc;
+                int is_lin = 0;
+                if (dk_tex_stage_info(b->regs, (int)i, &tw, &th, &is_lin)) {
+                    if (is_lin) {
+                        tscale[i][0] = 1.0f / (float)tw;
+                        tscale[i][1] = 1.0f / (float)th;
+                    }
+                    dk_rt_scale(tw, th, rt->w, rt->h, rt->aa_sx, rt->aa_sy, tscale[i]);
+                }
+                zdesc = zconv_pass(rt, 0);
                 tex_h[i] = dkMakeTextureHandle(zdesc, dk_tex_default_sampler(g_dk.tex));
-                tscale[i][0] = 1.0f / (float)rt->w;
-                tscale[i][1] = 1.0f / (float)rt->h;
                 continue;
             }
         }
@@ -1010,7 +1075,8 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     if (!vs || !fs)
         return;
 
-    /* Stream vertex attributes (direct formats uploaded as-is, fallback to float4). */
+    /* Stream vertex attributes with interleaved-VBO sharing AND per-slot
+     * vtx_epoch dedup (cuts upload bandwidth & memory by ~10x!). */
     memset(attribs, 0, sizeof(attribs));
     memset(bufs, 0, sizeof(bufs));
     memset(buf_ext, 0, sizeof(buf_ext));
@@ -1022,38 +1088,102 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
             uint32_t ab = 0;
             if (dk_conv_vtx_attrib(b->direct[a].type, b->direct[a].size, &dsz, &dt, &bgra, &ab)) {
                 uint32_t stride = b->direct[a].stride ? b->direct[a].stride : ab;
+                const uint8_t *ptr = b->direct[a].ptr;
                 uint32_t bytes = stride * b->vertex_count;
                 DkGpuAddr gpu = 0;
-                void *dst = dk_upload_alloc(&g_dk.upload, bytes, 16, &gpu);
-                if (dst) {
-                    memcpy(dst, b->direct[a].ptr, bytes);
-                    attribs[a].bufferId = num_bufs;
-                    attribs[a].offset = 0;
-                    attribs[a].size = dsz;
-                    attribs[a].type = dt;
-                    attribs[a].isBgra = (uint32_t)bgra;
-                    bufs[num_bufs].stride = stride;
-                    buf_ext[num_bufs].addr = gpu;
-                    buf_ext[num_bufs].size = bytes;
-                    num_bufs++;
-                    continue;
+                uint32_t off_in_buf = 0;
+                int found = 0;
+
+                /* 1. Interleaved share with an attribute already bound in this draw. */
+                for (i = 0; i < num_bufs; i++) {
+                    if (bufs[i].stride == stride && buf_ext[i].size >= bytes) {
+                        /* Recover the host ptr for this buffer via direct[] match. */
+                        uint32_t pa;
+                        for (pa = 0; pa < a; pa++) {
+                            if ((b->attr_direct & (1u << pa)) && attribs[pa].bufferId == i && b->direct[pa].ptr) {
+                                ptrdiff_t delta = ptr - (b->direct[pa].ptr - attribs[pa].offset);
+                                if (delta >= 0 && (uint32_t)delta + ab <= stride) {
+                                    attribs[a].bufferId = i;
+                                    attribs[a].offset = (uint32_t)delta;
+                                    attribs[a].size = dsz;
+                                    attribs[a].type = dt;
+                                    attribs[a].isBgra = (uint32_t)bgra;
+                                    found = 1;
+                                    break;
+                                }
+                                break;
+                            }
+                        }
+                        if (found) break;
+                    }
                 }
+                if (found)
+                    continue;
+
+                /* 2. Per-slot cache keyed by (vtx_epoch, interleaved base, bytes). */
+                if (b->vtx_epoch != 0) {
+                    uint32_t k;
+                    for (k = 0; k < g_dk.vcache_used; k++) {
+                        if (g_dk.vcache[k].epoch == b->vtx_epoch &&
+                            g_dk.vcache[k].stride == stride &&
+                            g_dk.vcache[k].bytes >= bytes) {
+                            ptrdiff_t d = ptr - g_dk.vcache[k].ptr;
+                            if (d >= 0 && (uint32_t)d + ab <= stride) {
+                                gpu = g_dk.vcache[k].gpu;
+                                off_in_buf = (uint32_t)d;
+                                bytes = g_dk.vcache[k].bytes;
+                                found = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!found) {
+                    void *dst = dk_upload_alloc(&g_dk.upload, bytes, 16, &gpu);
+                    if (!dst) {
+                        g_dk.stat_up_drops++;
+                        if (g_dk.stat_up_drops <= 5u)
+                            fprintf(stderr, "  [DK] upload ring full (%u/%u KiB) on draw v=%u stride=%u\n",
+                                    g_dk.upload.off >> 10, g_dk.upload.slot_size >> 10, b->vertex_count, stride);
+                        return;
+                    }
+                    memcpy(dst, ptr, bytes);
+                    if (b->vtx_epoch != 0 && g_dk.vcache_used < 512u) {
+                        uint32_t k = g_dk.vcache_used++;
+                        g_dk.vcache[k].epoch = b->vtx_epoch;
+                        g_dk.vcache[k].ptr = ptr;
+                        g_dk.vcache[k].stride = stride;
+                        g_dk.vcache[k].bytes = bytes;
+                        g_dk.vcache[k].gpu = gpu;
+                    }
+                }
+                attribs[a].bufferId = num_bufs;
+                attribs[a].offset = off_in_buf;
+                attribs[a].size = dsz;
+                attribs[a].type = dt;
+                attribs[a].isBgra = (uint32_t)bgra;
+                bufs[num_bufs].stride = stride;
+                buf_ext[num_bufs].addr = gpu;
+                buf_ext[num_bufs].size = bytes;
+                num_bufs++;
+                continue;
             }
         }
-        /* Converted float4 or constant fallback */
-        {
+        /* Converted float4 (present) or stride=0 single constant (absent). */
+        if ((b->attr_present & (1u << a)) && b->attrs) {
             uint32_t bytes = b->vertex_count * 16u;
             DkGpuAddr gpu = 0;
             float *dst = (float *)dk_upload_alloc(&g_dk.upload, bytes, 16, &gpu);
-            if (!dst)
+            if (!dst) {
+                g_dk.stat_up_drops++;
+                if (g_dk.stat_up_drops <= 5u)
+                    fprintf(stderr, "  [DK] upload ring full (%u/%u KiB) on draw v=%u\n",
+                            g_dk.upload.off >> 10, g_dk.upload.slot_size >> 10, b->vertex_count);
                 return;
-            if ((b->attr_present & (1u << a)) && b->attrs) {
-                for (i = 0; i < b->vertex_count; i++)
-                    memcpy(dst + i * 4, b->attrs + (i * NV2A_RAW_ATTRS + a) * 4, 16);
-            } else {
-                for (i = 0; i < b->vertex_count; i++)
-                    memcpy(dst + i * 4, b->attr_const[a], 16);
             }
+            for (i = 0; i < b->vertex_count; i++)
+                memcpy(dst + i * 4, b->attrs + (i * NV2A_RAW_ATTRS + a) * 4, 16);
             attribs[a].bufferId = num_bufs;
             attribs[a].offset = 0;
             attribs[a].size = DkVtxAttribSize_4x32;
@@ -1061,6 +1191,23 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
             bufs[num_bufs].stride = 16u;
             buf_ext[num_bufs].addr = gpu;
             buf_ext[num_bufs].size = bytes;
+            num_bufs++;
+        } else {
+            /* Absent attribute: upload 16 bytes once with stride=0 (HW broadcast). */
+            DkGpuAddr gpu = 0;
+            float *dst = (float *)dk_upload_alloc(&g_dk.upload, 16u, 16, &gpu);
+            if (!dst) {
+                g_dk.stat_up_drops++;
+                return;
+            }
+            memcpy(dst, b->attr_const[a], 16u);
+            attribs[a].bufferId = num_bufs;
+            attribs[a].offset = 0;
+            attribs[a].size = DkVtxAttribSize_4x32;
+            attribs[a].type = DkVtxAttribType_Float;
+            bufs[num_bufs].stride = 0u;
+            buf_ext[num_bufs].addr = gpu;
+            buf_ext[num_bufs].size = 16u;
             num_bufs++;
         }
     }
@@ -1081,7 +1228,7 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     dkCmdBufBindRenderTargets(g_dk.cb, &cv, 1, zv);
     vp.x = 0.0f; vp.y = 0.0f; vp.width = (float)cs->pw; vp.height = (float)cs->ph;
     vp.near = 0.0f; vp.far = 1.0f;
-    sc.x = 0; sc.y = 0; sc.width = cs->pw; sc.height = cs->ph;
+    dk_surface_scissor(b->regs, cs, &sc);
     dkCmdBufSetViewports(g_dk.cb, 0, &vp, 1);
     dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
 
@@ -1154,9 +1301,12 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         }
     }
 
+    if (g_dk.upload.off > g_dk.stat_up_peak)
+        g_dk.stat_up_peak = g_dk.upload.off;
     cs->drawn_seq = ++g_dk.surf.seq;
     g_dk.pending_render = 1;
-    g_dk.last_surf = cs;
+    if (cs->w >= 640u && cs->h >= 400u)
+        g_dk.last_surf = cs;
     g_dk.stat_draws++;
 }
 
@@ -1367,10 +1517,11 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
         return;
     dk_shader_stats(g_dk.sh, &loaded, &total, &miss, &cused, &ccap);
     snprintf(out, n,
-             "DK %.1f/s draws=%u clears=%u blits=%u sgn=%u cz=%u zconv=%u sh=%u/%u miss=%u code=%uK/%uK",
+             "DK %.1f/s draws=%u clears=%u blits=%u sgn=%u cz=%u zconv=%u up=%uK/%uK drop=%u sh=%u/%u miss=%u code=%uK/%uK",
              secs > 0.0 ? (double)dframes / secs : 0.0,
              g_dk.stat_draws, g_dk.stat_clears, g_dk.stat_blits,
              g_dk.stat_sgn_draws, g_dk.stat_cz_loads, g_dk.stat_zconv,
+             g_dk.stat_up_peak >> 10, g_dk.upload.slot_size >> 10, g_dk.stat_up_drops,
              loaded, total, miss, cused >> 10, ccap >> 10);
     g_dk.stat_draws = 0;
     g_dk.stat_clears = 0;
@@ -1378,6 +1529,8 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     g_dk.stat_sgn_draws = 0;
     g_dk.stat_cz_loads = 0;
     g_dk.stat_zconv = 0;
+    g_dk.stat_up_peak = 0;
+    g_dk.stat_up_drops = 0;
 }
 
 void nv2a_dk_prewarm_start(void)

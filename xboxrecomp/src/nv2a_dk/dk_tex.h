@@ -89,6 +89,9 @@ uint32_t dk_tex_get_sampler(DkTexCache *tc, DkFilter min_f, DkFilter mag_f,
 uint32_t dk_tex_white_desc(DkTexCache *tc);
 uint32_t dk_tex_default_sampler(DkTexCache *tc);
 
+/* Return logical (w, h) and whether stage `st` uses linear (texel-space) UVs. */
+int dk_tex_stage_info(const uint32_t *r, int st, uint32_t *out_w, uint32_t *out_h, int *out_is_lin);
+
 /* Resolve & upload (if new/changed) an NV2A texture stage `st` from regs `r`.
  * Returns DkResHandle combining image + sampler IDs. */
 DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,

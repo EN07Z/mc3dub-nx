@@ -14,9 +14,10 @@
 
 typedef struct {
     uint32_t    va;
-    uint32_t    w, h;         /* logical title pixels */
+    uint32_t    w, h;         /* active logical title pixels */
     uint32_t    vw, vh;       /* drawn width/height (e.g. 720x480) */
-    uint32_t    pw, ph;       /* scaled physical DkImage pixels */
+    uint32_t    pw, ph;       /* active scaled physical pixels */
+    uint32_t    alloc_pw, alloc_ph; /* allocated DkImage dimensions */
     uint32_t    aa_sx, aa_sy;
     uint32_t    drawn_seq;    /* bumped on draw/clear */
     uint32_t    cload_seq;    /* seq of colour image loaded into this zeta */
