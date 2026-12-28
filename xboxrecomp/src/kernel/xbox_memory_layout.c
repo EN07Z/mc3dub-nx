@@ -1153,8 +1153,15 @@ static void spin_ack_flush(void)
 
 void recomp_spin_wake(void)
 {
+    volatile uint32_t *regs = (volatile uint32_t *)
+        ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u);
     spin_ack_flush();
+    nv2a_ack_flags(regs);
     if (!__atomic_load_n(&s_hw_sleepers, __ATOMIC_RELAXED))
+        return;
+    /* Only wake the pushbuffer thread when DMA_PUT actually moved ahead of DMA_GET. */
+    if (*(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT) ==
+        *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET))
         return;
     pthread_mutex_lock(&s_hw_lock);
     s_hw_wakes++;
@@ -1202,7 +1209,7 @@ static DWORD WINAPI nv2a_flag_thread(LPVOID param)
     volatile uint32_t *regs = (volatile uint32_t *)param;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         nv2a_ack_flags(regs);
-        nv2a_thread_pause(0);
+        Sleep(1);
     }
     return 0;
 }

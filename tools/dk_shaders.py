@@ -378,10 +378,25 @@ void main() {
         "frag",
         """#version 460
 layout(location = 0) in vec4 vD0;
+layout(location = 2) in vec4 vT0;
+layout(std140, binding = 0) uniform DkFsU {
+    vec4 u_tscale[4];
+    vec4 u_c0[8];
+    vec4 u_c1[8];
+    vec4 u_fc0;
+    vec4 u_fc1;
+    vec4 u_fogcolor;
+    int  u_alpha_func;
+    float u_alpha_ref;
+    int  u_sgn;
+    int  u_pad0;
+};
+layout(binding = 0) uniform sampler2D t0;
 layout(location = 0) out vec4 fragColor;
 void main() {
-    /* Diagnostic magenta tint for missing shader keys. */
-    fragColor = vec4(1.0, 0.0, 1.0, max(vD0.a, 0.5));
+    /* Graceful textured fallback for any unseen NV2A combiner key (still logged to progcache_missing.bin). */
+    vec4 tex = texture(t0, vT0.xy * u_tscale[0].xy);
+    fragColor = tex * vD0;
 }
 """,
     ),

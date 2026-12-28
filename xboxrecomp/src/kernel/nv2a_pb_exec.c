@@ -30,6 +30,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
@@ -54,6 +57,72 @@ static int env_once(const char *name, int *cache)
 static int pb_verbose(void)   { static int c = -1; return env_once("RECOMP_PB_EXEC_VERBOSE", &c); }
 static int pb_ffp_trace(void) { static int c = -1; return env_once("RECOMP_FFP_TRACE", &c); }
 void nv2a_pb_exec_report(void);
+
+/* Lightweight per-phase ARM-tick profiler for pushbuffer execution (Switch). */
+static struct {
+    uint64_t t_scan, t_bulk, t_meth, t_cull, t_prep, t_draw, t_trap, t_flip_wait, t_flip_be, t_blit;
+    uint32_t scans, words, bulk_words, meth_words, headers, bulk_miss, draws, culled, traps, blits;
+} s_pbp;
+
+static int s_pbp_on = -1;
+
+static inline uint64_t pbp_now(void)
+{
+#ifdef __SWITCH__
+    if (s_pbp_on < 0)
+        s_pbp_on = (getenv("MC3_PERF") != NULL);
+    return s_pbp_on ? armGetSystemTick() : 0u;
+#else
+    return 0;
+#endif
+}
+
+void nv2a_pb_prof_add_scan(uint64_t dt_scan, uint64_t dt_bulk, uint64_t dt_meth,
+                           uint32_t words, uint32_t bulk_words, uint32_t meth_words,
+                           uint32_t headers, uint32_t bulk_miss)
+{
+    s_pbp.t_scan += dt_scan;
+    s_pbp.t_bulk += dt_bulk;
+    s_pbp.t_meth += dt_meth;
+    s_pbp.scans++;
+    s_pbp.words += words;
+    s_pbp.bulk_words += bulk_words;
+    s_pbp.meth_words += meth_words;
+    s_pbp.headers += headers;
+    s_pbp.bulk_miss += bulk_miss;
+}
+
+void nv2a_pb_prof_stats(uint32_t dframes, char *out, size_t n)
+{
+#ifdef __SWITCH__
+    uint64_t freq = armGetSystemTickFreq();
+    double to_ms = (dframes > 0 && freq > 0) ? (1000.0 / ((double)freq * (double)dframes)) : 0.0;
+    double ms_sc = (double)s_pbp.t_scan * to_ms;
+    double ms_bk = (double)s_pbp.t_bulk * to_ms;
+    double ms_me = (double)s_pbp.t_meth * to_ms;
+    double ms_cu = (double)s_pbp.t_cull * to_ms;
+    double ms_pr = (double)s_pbp.t_prep * to_ms;
+    double ms_dr = (double)s_pbp.t_draw * to_ms;
+    double ms_tr = (double)s_pbp.t_trap * to_ms;
+    double ms_fw = (double)s_pbp.t_flip_wait * to_ms;
+    double ms_fb = (double)s_pbp.t_flip_be * to_ms;
+    double ms_bl = (double)s_pbp.t_blit * to_ms;
+    double ms_hdr = ms_sc - ms_bk - ms_me;
+    double ms_me_only = ms_me - (ms_cu + ms_pr + ms_dr + ms_tr + ms_fw + ms_fb + ms_bl);
+    if (out && n > 0) {
+        uint32_t df = dframes ? dframes : 1u;
+        snprintf(out, n,
+                 "PB sc=%.2f(walk=%.2f cu=%.2f pr=%.2f dr=%.2f tr=%.2f fw=%.2f fb=%.2f) h=%u w=%u d=%u(c=%u)",
+                 ms_sc, ms_hdr + ms_bk + ms_me_only, ms_cu, ms_pr, ms_dr, ms_tr, ms_fw, ms_fb,
+                 s_pbp.headers / df, s_pbp.words / df,
+                 s_pbp.draws / df, s_pbp.culled / df);
+    }
+#else
+    (void)dframes;
+    if (out && n > 0) out[0] = '\0';
+#endif
+    memset(&s_pbp, 0, sizeof(s_pbp));
+}
 
 /* Would writing this surface land on the title's own image?
  *
@@ -258,6 +327,9 @@ static struct {
     uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
     uint32_t   idx[NV_MAX_INDICES];   /* DRAW_ARRAYS starts are 24-bit */
     uint32_t   idx_count;
+    uint32_t   idx_min, idx_max;
+    uint32_t   da_start, da_count;
+    int        da_only;
     /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
      * instead of into a buffer the title points at. Same vertex format, a
      * different place to read them from. */
@@ -431,7 +503,8 @@ static uint32_t s_reg[0x2000 / 4];
 /* 64-byte blocks of s_reg changed since a queueing back end last looked
  * (nv2a_pb_reg_dirty); starts all set. */
 static uint8_t s_reg_dirty[0x2000 / 64] = { [0 ... 0x2000 / 64 - 1] = 1 };
-uint8_t *nv2a_pb_reg_dirty(void) { return s_reg_dirty; }
+static int s_reg_dirty_used;
+uint8_t *nv2a_pb_reg_dirty(void) { s_reg_dirty_used = 1; return s_reg_dirty; }
 static float reg_f(uint32_t method) { float f; memcpy(&f, &s_reg[method / 4], 4); return f; }
 
 static uint32_t s_sem_va;
@@ -612,22 +685,32 @@ static int vp_method(uint32_t method, uint32_t param)
 
     if (method >= NV097_SET_TRANSFORM_PROGRAM && method < NV097_SET_TRANSFORM_PROGRAM + 0x80) {
         slot = (method - NV097_SET_TRANSFORM_PROGRAM) / 4;
-        if (s_vp.prog_load < VP_SLOTS)
-            s_vp.prog[s_vp.prog_load][slot % 4] = param;
-        if (slot % 4 == 3)
+        if (s_vp.prog_load < VP_SLOTS) {
+            uint32_t c = slot & 3u;
+            if (s_vp.prog[s_vp.prog_load][c] != param) {
+                s_vp.prog[s_vp.prog_load][c] = param;
+                s_vp.gen++;
+                s_vp.prog_gen++;
+            }
+        }
+        if ((slot & 3u) == 3u)
             s_vp.prog_load++;
-        s_vp.gen++;
-        s_vp.prog_gen++;
         return 1;
     }
     if (method >= NV097_SET_TRANSFORM_CONSTANT && method < NV097_SET_TRANSFORM_CONSTANT + 0x80) {
         slot = (method - NV097_SET_TRANSFORM_CONSTANT) / 4;
-        if (s_vp.const_load < VP_CONSTS)
-            memcpy(&s_vp.c[s_vp.const_load][slot % 4], &param, 4);
-        if (slot % 4 == 3)
+        if (s_vp.const_load < VP_CONSTS) {
+            uint32_t c = slot & 3u;
+            uint32_t cur;
+            memcpy(&cur, &s_vp.c[s_vp.const_load][c], 4);
+            if (cur != param) {
+                memcpy(&s_vp.c[s_vp.const_load][c], &param, 4);
+                s_vp.gen++;
+                s_vp.const_gen++;
+            }
+        }
+        if ((slot & 3u) == 3u)
             s_vp.const_load++;
-        s_vp.gen++;
-        s_vp.const_gen++;
         return 1;
     }
     switch (method) {
@@ -3144,7 +3227,8 @@ static int cull_batch(uint32_t lo, uint32_t nv)
     int vp, off;
 
     if (s_cull.on < 0) {
-        s_cull.on = cull_env("RECOMP_CULL", 1);
+        int dflt = (s_backend && (s_backend->flags & NV2A_BACKEND_NO_CULL)) ? 0 : 1;
+        s_cull.on = cull_env("RECOMP_CULL", dflt);
         s_cull.check = cull_env("RECOMP_CULL_CHECK", 0);
         s_cull.stats = cull_env("RECOMP_DRAW_STATS", 0);
     }
@@ -3244,14 +3328,15 @@ static uint16_t raw_direct_attrs(Nv2aRawBatch *rb, uint16_t present,
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     uint16_t mask = 0;
-    uint32_t a;
+    uint32_t m;
 
-    for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+    for (m = present; m; m &= m - 1u) {
+        uint32_t a = (uint32_t)__builtin_ctz(m);
         const VertexAttr *va = &s_gpu.attr[a];
         uint32_t elem;
         size_t first, end;
 
-        if (!(present & (1u << a)) || va->size > 4)
+        if (va->size > 4)
             continue;
         switch (va->type) {
         case 0: if (va->size != 4) continue; elem = 4; break;
@@ -3318,59 +3403,85 @@ static void attr_const_init(void);
 
 void (*nv2a_raw_batch_hook)(Nv2aRawBatch *rb, float *attrs);
 
-static void raw_batch(void)
+static void da_materialize(void)
 {
-    Nv2aRawBatch rb;
-    uint32_t lo = 0xFFFFFFFFu, hi = 0, i, a, nv;
+    uint32_t i, start, count;
+    if (!s_gpu.da_only)
+        return;
+    start = s_gpu.da_start;
+    count = s_gpu.da_count;
+    s_gpu.da_only = 0;
+    s_gpu.da_count = 0;
+    for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++) {
+        uint32_t v = start + i;
+        s_gpu.idx[s_gpu.idx_count++] = v;
+        if (v < s_gpu.idx_min) s_gpu.idx_min = v;
+        if (v > s_gpu.idx_max) s_gpu.idx_max = v;
+    }
+}
+
+static void raw_batch_ex(uint32_t lo, uint32_t nv, int trivial_seq)
+{
+    static Nv2aRawBatch rb;
+    static uint32_t s_last_rb_aconst_gen;
+    uint32_t i, a;
     uint16_t present = 0, direct = 0;
+    uint64_t tp0 = pbp_now(), tc0, tc1, td0, td1;
 
     attr_const_init();
 
-    for (i = 0; i < s_gpu.idx_count; i++) {
-        if (s_gpu.idx[i] < lo) lo = s_gpu.idx[i];
-        if (s_gpu.idx[i] > hi) hi = s_gpu.idx[i];
-    }
-    nv = hi - lo + 1;
-    if (nv > 1u << 20)
+    if (nv == 0 || nv > (1u << 20))
         return;                                 /* not a real batch */
+    s_pbp.draws++;
+    tc0 = pbp_now();
     if (cull_batch(lo, nv)) {
+        tc1 = pbp_now();
+        s_pbp.t_cull += tc1 - tc0;
+        s_pbp.t_prep += tc0 - tp0;
+        s_pbp.culled++;
         s_fs.culled++;
         s_gpu.drawn_offset = s_gpu.color_offset;
         s_gpu.drawn_pitch = s_gpu.pitch;
         return;
     }
-    if (nv > s_raw_cap_v) {
-        free(s_raw_attrs);
-        s_raw_cap_v = nv + 1024;
-        s_raw_attrs = (float *)malloc((size_t)s_raw_cap_v * NV2A_RAW_ATTRS * 4
-                                      * sizeof(float));
-    }
-    if (s_gpu.idx_count > s_raw_cap_i) {
-        free(s_raw_idx);
-        s_raw_cap_i = s_gpu.idx_count + 1024;
-        s_raw_idx = (uint32_t *)malloc((size_t)s_raw_cap_i * sizeof(uint32_t));
-    }
-    if (!s_raw_attrs || !s_raw_idx)
-        return;
+    tc1 = pbp_now();
+    s_pbp.t_cull += tc1 - tc0;
+
     for (a = 0; a < NV2A_RAW_ATTRS && a < NV_VERTEX_ATTRS; a++)
         if (s_gpu.attr[a].size && s_gpu.attr[a].stride)
             present |= (uint16_t)(1u << a);
-    memset(&rb, 0, sizeof rb);
+
     if (raw_direct_on())
         direct = raw_direct_attrs(&rb, present, lo, nv);
+    else
+        rb.attr_direct = 0;
+
     if (direct) {
         /* Convert only what the back end cannot take as stored (CMP
          * normals, arrays that run off their buffer). Most batches have
          * nothing left here. */
         uint16_t conv = present & (uint16_t)~direct;
-        for (a = 0; conv && a < NV2A_RAW_ATTRS; a++) {
-            if (!(conv & (1u << a)))
-                continue;
-            for (i = 0; i < nv; i++)
-                fetch_attr(&s_gpu.attr[a], lo + i,
-                           s_raw_attrs + ((size_t)i * NV2A_RAW_ATTRS + a) * 4);
+        if (conv) {
+            if (nv > s_raw_cap_v) {
+                free(s_raw_attrs);
+                s_raw_cap_v = nv + 1024;
+                s_raw_attrs = (float *)malloc((size_t)s_raw_cap_v * NV2A_RAW_ATTRS * 4 * sizeof(float));
+                if (!s_raw_attrs) return;
+            }
+            for (uint32_t m = conv; m; m &= m - 1u) {
+                a = (uint32_t)__builtin_ctz(m);
+                for (i = 0; i < nv; i++)
+                    fetch_attr(&s_gpu.attr[a], lo + i,
+                               s_raw_attrs + ((size_t)i * NV2A_RAW_ATTRS + a) * 4);
+            }
         }
     } else {
+        if (nv > s_raw_cap_v) {
+            free(s_raw_attrs);
+            s_raw_cap_v = nv + 1024;
+            s_raw_attrs = (float *)malloc((size_t)s_raw_cap_v * NV2A_RAW_ATTRS * 4 * sizeof(float));
+            if (!s_raw_attrs) return;
+        }
         for (i = 0; i < nv; i++) {
             float *v = s_raw_attrs + (size_t)i * NV2A_RAW_ATTRS * 4;
             for (a = 0; a < NV2A_RAW_ATTRS; a++) {
@@ -3380,15 +3491,31 @@ static void raw_batch(void)
             }
         }
     }
-    for (i = 0; i < s_gpu.idx_count; i++)
-        s_raw_idx[i] = s_gpu.idx[i] - lo;
+
+    if (trivial_seq && (s_backend->flags & NV2A_BACKEND_NO_TRIVIAL_IDX) && !nv2a_raw_batch_hook) {
+        rb.indices = NULL;
+        rb.index_count = 0;
+    } else {
+        if (s_gpu.idx_count > s_raw_cap_i) {
+            free(s_raw_idx);
+            s_raw_cap_i = s_gpu.idx_count + 1024;
+            s_raw_idx = (uint32_t *)malloc((size_t)s_raw_cap_i * sizeof(uint32_t));
+            if (!s_raw_idx) return;
+        }
+        if (lo == 0) {
+            rb.indices = s_gpu.idx;
+        } else {
+            for (i = 0; i < s_gpu.idx_count; i++)
+                s_raw_idx[i] = s_gpu.idx[i] - lo;
+            rb.indices = s_raw_idx;
+        }
+        rb.index_count = s_gpu.idx_count;
+    }
 
     rb.prim = s_gpu.prim;
     rb.vertex_count = nv;
     rb.attr_present = present;
     rb.attrs = s_raw_attrs;
-    rb.indices = s_raw_idx;
-    rb.index_count = s_gpu.idx_count;
     rb.regs = s_reg;
     rb.vp_program = (const uint32_t (*)[4])s_vp.prog;
     rb.vp_slots = VP_SLOTS;
@@ -3398,17 +3525,32 @@ static void raw_batch(void)
     rb.color_va = rb.surface.color_va;
     rb.zeta_va = s_gpu.rs.zeta_va;
     rb.xform = batch_is_vp() ? 2 : batch_is_ffp() ? 1 : 0;
-    memcpy(rb.composite, s_gpu.composite, sizeof rb.composite);
-    memcpy(rb.vp_offset, s_gpu.vp_offset, sizeof rb.vp_offset);
+    if (rb.xform != 2) {
+        memcpy(rb.composite, s_gpu.composite, sizeof rb.composite);
+        memcpy(rb.vp_offset, s_gpu.vp_offset, sizeof rb.vp_offset);
+    }
     rb.aa_sx = s_gpu.aa_sx;
     rb.aa_sy = s_gpu.aa_sy;
     rb.vp_start = s_vp.prog_start;
-    for (i = 0; i < 4; i++) {
-        uint32_t base = (0x1B00u + i * 0x40u) / 4;
-        rb.tex_va[i] = s_reg[base] ? dma_resolve(s_reg[base]) : 0;
-        rb.pal_va[i] = (s_reg[base + 8] & ~0x3Fu) ? dma_resolve(s_reg[base + 8] & ~0x3Fu) : 0;
+    {
+        uint32_t sh_prog = s_reg[0x1E70 / 4];
+        for (i = 0; i < 4; i++) {
+            uint32_t base = (0x1B00u + i * 0x40u) / 4;
+            uint32_t tmode = (sh_prog >> (5u * i)) & 0x1Fu;
+            if (tmode == 0u || tmode == 4u || tmode == 5u ||
+                !(s_reg[base + 3] & 0x40000000u) || !s_reg[base]) {
+                rb.tex_va[i] = 0;
+                rb.pal_va[i] = 0;
+            } else {
+                rb.tex_va[i] = dma_resolve(s_reg[base]);
+                rb.pal_va[i] = (s_reg[base + 8] & ~0x3Fu) ? dma_resolve(s_reg[base + 8] & ~0x3Fu) : 0;
+            }
+        }
     }
-    memcpy(rb.attr_const, s_gpu.attr_const, sizeof rb.attr_const);
+    if (s_last_rb_aconst_gen != s_gpu.attr_const_gen) {
+        memcpy(rb.attr_const, s_gpu.attr_const, sizeof rb.attr_const);
+        s_last_rb_aconst_gen = s_gpu.attr_const_gen;
+    }
     rb.attr_const_gen = s_gpu.attr_const_gen;
     if (s_gpu.inline_active)
         s_vtx_epoch++;                          /* the payload buffer is reused */
@@ -3419,11 +3561,30 @@ static void raw_batch(void)
     rb.vp_const_gen = s_vp.const_gen ? s_vp.const_gen : 1;
     if (nv2a_raw_batch_hook)
         nv2a_raw_batch_hook(&rb, s_raw_attrs);
+    td0 = pbp_now();
+    s_pbp.t_prep += (tc0 - tp0) + (td0 - tc1);
     s_backend->draw_raw(&rb);
+    td1 = pbp_now();
+    s_pbp.t_draw += td1 - td0;
     s_fs.raw++;
-    s_gpu.tris_drawn += s_gpu.idx_count / 3;
+    s_gpu.tris_drawn += (trivial_seq ? nv : s_gpu.idx_count) / 3;
     s_gpu.drawn_offset = s_gpu.color_offset;
     s_gpu.drawn_pitch = s_gpu.pitch;
+}
+
+static void raw_batch(void)
+{
+    uint32_t lo = 0xFFFFFFFFu, hi = 0, i;
+    if (s_gpu.idx_min <= s_gpu.idx_max) {
+        lo = s_gpu.idx_min;
+        hi = s_gpu.idx_max;
+    } else {
+        for (i = 0; i < s_gpu.idx_count; i++) {
+            if (s_gpu.idx[i] < lo) lo = s_gpu.idx[i];
+            if (s_gpu.idx[i] > hi) hi = s_gpu.idx[i];
+        }
+    }
+    raw_batch_ex(lo, hi - lo + 1u, 0);
 }
 
 static void raster_batch(void)
@@ -3799,9 +3960,21 @@ static void draw_inline_array(void)
         if (s_gpu.attr[a].size)
             s_gpu.attr[a].stride = vsize;
 
+    if (s_backend && s_backend->draw_raw && (s_backend->flags & NV2A_BACKEND_NO_TRIVIAL_IDX)
+     && !pb_verbose() && !nv2a_raw_batch_hook) {
+        s_gpu.inline_active = 1;
+        s_gpu.draws++;
+        s_gpu.verts += count;
+        raw_batch_ex(0, count, 1);
+        s_gpu.inline_active = 0;
+        goto out;
+    }
+
     for (i = 0; i < count; i++)
         s_gpu.idx[i] = i;
     s_gpu.idx_count = count;
+    s_gpu.idx_min = 0;
+    s_gpu.idx_max = count - 1u;
 
     s_gpu.inline_active = 1;
     draw_primitive();
@@ -3848,12 +4021,28 @@ static void draw_immediate(void)
     s_gpu.attr[0].stride = s_gpu.attr[3].stride = s_gpu.attr[9].stride =
         IMM_VERTEX_DWORDS * 4;
 
+    /* fetch_attr bounds-checks against inline_count dwords. */
+    s_gpu.inline_count = s_gpu.imm_count * IMM_VERTEX_DWORDS;
+    if (s_backend && s_backend->draw_raw && (s_backend->flags & NV2A_BACKEND_NO_TRIVIAL_IDX)
+     && !pb_verbose() && !nv2a_raw_batch_hook) {
+        uint32_t cnt = s_gpu.imm_count < NV_MAX_INDICES ? s_gpu.imm_count : NV_MAX_INDICES;
+        s_gpu.inline_active = 1;
+        s_gpu.draws++;
+        s_gpu.verts += cnt;
+        raw_batch_ex(0, cnt, 1);
+        s_gpu.inline_active = 0;
+        memcpy(s_gpu.attr, saved, sizeof saved);
+        s_gpu.idx_count = 0;
+        s_gpu.inline_count = 0;
+        return;
+    }
+
     for (i = 0; i < s_gpu.imm_count && i < NV_MAX_INDICES; i++)
         s_gpu.idx[i] = i;
     s_gpu.idx_count = i;
+    s_gpu.idx_min = 0;
+    s_gpu.idx_max = i ? i - 1u : 0;
 
-    /* fetch_attr bounds-checks against inline_count dwords. */
-    s_gpu.inline_count = s_gpu.imm_count * IMM_VERTEX_DWORDS;
     s_gpu.inline_active = 1;
     draw_primitive();
     s_gpu.inline_active = 0;
@@ -4089,6 +4278,8 @@ static void trap_deliver_hooked(volatile uint32_t *nv, uint32_t method,
     extern void xbox_Nv2aHoldInterrupts(int on);
     ULONGLONG give_up = GetTickCount64() + 2000;
     static unsigned handled_n;
+    uint64_t tt0 = pbp_now();
+    s_pbp.traps++;
 
     xbox_Nv2aHoldInterrupts(1);        /* the ack thread leaves PGRAPH alone */
     while (InterlockedCompareExchange(&s_trap_lock, 1, 0) != 0)
@@ -4125,6 +4316,7 @@ static void trap_deliver_hooked(volatile uint32_t *nv, uint32_t method,
     if ((++handled_n & 1023) == 0)
         fprintf(stderr, "  [PB] NOP trap handled, %u so far\n", handled_n);
     xbox_Nv2aHoldInterrupts(0);
+    s_pbp.t_trap += pbp_now() - tt0;
 }
 
 /* Flips the driver has retired, reported by the project (the retire is D3D
@@ -4229,12 +4421,15 @@ static void blit_do(uint32_t size)
             fprintf(stderr, "  [GPU] blit %ux%u %08X (%u,%u) -> %08X (%u,%u), format %u\n",
                     b.w, b.h, b.src_va, b.sx, b.sy, b.dst_va, b.dx, b.dy, b.format);
     }
+    uint64_t tb0 = pbp_now();
     for (y = 0; y < b.h; y++)
         memmove(mem + b.dst_va + (size_t)(b.dy + y) * b.dst_pitch + (size_t)b.dx * b.bpp,
                 mem + b.src_va + (size_t)(b.sy + y) * b.src_pitch + (size_t)b.sx * b.bpp,
                 (size_t)b.w * b.bpp);
     if (s_backend && s_backend->blit)
         s_backend->blit(&b);
+    s_pbp.t_blit += pbp_now() - tb0;
+    s_pbp.blits++;
 }
 
 /* 1: the method was the 2D engine's and is done. */
@@ -4264,6 +4459,605 @@ static int blit_method(uint32_t subch, uint32_t method, uint32_t param)
         case 0x0304: s_2d.out = param; return 1;
         case 0x0308: blit_do(param);   return 1;
         }
+    }
+    return 0;
+}
+
+/* ── Fast table-driven unified pushbuffer executor (for raw GPU backends) ── */
+void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+static uint8_t  s_mclass[2048];
+static uint16_t s_reg_only_run[2048];
+static int      s_mclass_ready;
+
+static void pb_mclass_init(void)
+{
+    uint32_t m, i;
+    if (s_mclass_ready)
+        return;
+    memset(s_mclass, 0, sizeof(s_mclass));
+    /* Mark every 3D method that does more than updating s_reg[m >> 2]. */
+    s_mclass[0x0100u >> 2] = 1; /* NO_OPERATION */
+    for (m = NV097_SET_FLIP_READ; m <= NV097_FLIP_STALL; m += 4u) s_mclass[m >> 2] = 1;
+    s_mclass[NV097_SET_TRANSFORM_EXEC_MODE >> 2] = 1;
+    for (m = NV097_SET_SURFACE_CLIP_HORIZONTAL; m <= 0x0214u; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_COMPOSITE_MATRIX_FIRST; m <= NV097_SET_COMPOSITE_MATRIX_LAST; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_VIEWPORT_OFFSET_FIRST; m <= NV097_SET_VIEWPORT_OFFSET_LAST; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_VIEWPORT_SCALE_FIRST; m <= NV097_SET_VIEWPORT_SCALE_LAST; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_TRANSFORM_PROGRAM; m < NV097_SET_TRANSFORM_CONSTANT + 0x80u; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_VERTEX3F; m < NV097_SET_VERTEX3F + 12u; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_VERTEX4F; m < NV097_SET_VERTEX4F + 16u; m += 4u) s_mclass[m >> 2] = 1;
+    for (m = NV097_SET_VERTEX_DATA_ARRAY_OFFSET; m < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4u; m += 4u) s_mclass[m >> 2] = 1;
+    s_mclass[NV097_SET_BEGIN_END >> 2] = 1;
+    s_mclass[NV097_ARRAY_ELEMENT16 >> 2] = 1;
+    s_mclass[0x1808u >> 2] = 1; /* ARRAY_ELEMENT32 */
+    s_mclass[NV097_DRAW_ARRAYS >> 2] = 1;
+    s_mclass[NV097_INLINE_ARRAY >> 2] = 1;
+    for (m = NV097_SET_VERTEX_DATA2F_M; m < NV097_SET_VERTEX_DATA4F_M + NV_VERTEX_ATTRS * 16u; m += 4u) s_mclass[m >> 2] = 1;
+    s_mclass[0x1D70u >> 2] = 1; /* BACK_END_WRITE_SEMAPHORE_RELEASE */
+    s_mclass[0x1D8Cu >> 2] = 1; /* SET_ZSTENCIL_CLEAR_VALUE */
+    s_mclass[NV097_SET_COLOR_CLEAR_VALUE >> 2] = 1;
+    s_mclass[NV097_CLEAR_SURFACE >> 2] = 1;
+    s_mclass[NV097_SET_TRANSFORM_PROGRAM_LOAD >> 2] = 1;
+    s_mclass[NV097_SET_TRANSFORM_PROGRAM_START >> 2] = 1;
+    s_mclass[NV097_SET_TRANSFORM_CONSTANT_LOAD >> 2] = 1;
+
+    /* Precompute contiguous run length of MCLASS_REG_ONLY slots from each index. */
+    i = 2048u;
+    while (i-- > 0u) {
+        if (s_mclass[i])
+            s_reg_only_run[i] = 0u;
+        else
+            s_reg_only_run[i] = (i + 1u < 2048u) ? (uint16_t)(s_reg_only_run[i + 1u] + 1u) : 1u;
+    }
+    s_mclass_ready = 1;
+}
+
+static inline void pb_draw_arrays_add(uint32_t param)
+{
+    uint32_t start = param & 0x00FFFFFFu;
+    uint32_t cnt = ((param >> 24) & 0xFFu) + 1u;
+    if (!s_gpu.prim)
+        return;
+    if (s_gpu.idx_count == 0u && !s_gpu.da_only) {
+        s_gpu.da_only = 1;
+        s_gpu.da_start = start;
+        s_gpu.da_count = cnt;
+        return;
+    }
+    if (s_gpu.da_only && start == s_gpu.da_start + s_gpu.da_count &&
+        s_gpu.da_count + cnt <= NV_MAX_INDICES) {
+        s_gpu.da_count += cnt;
+        return;
+    }
+    if (s_gpu.da_only)
+        da_materialize();
+    for (uint32_t i = 0; i < cnt && s_gpu.idx_count < NV_MAX_INDICES; i++) {
+        uint32_t v = start + i;
+        s_gpu.idx[s_gpu.idx_count++] = v;
+        if (v < s_gpu.idx_min) s_gpu.idx_min = v;
+        if (v > s_gpu.idx_max) s_gpu.idx_max = v;
+    }
+}
+
+static inline void pb_begin_end_fast(uint32_t param)
+{
+    if (param) {
+        s_gpu.prim = param;
+        s_gpu.idx_count = 0;
+        s_gpu.inline_count = 0;
+        s_gpu.imm_count = 0;
+        s_gpu.da_only = 0;
+        s_gpu.da_count = 0;
+        s_gpu.idx_min = 0xFFFFFFFFu;
+        s_gpu.idx_max = 0;
+    } else {
+        if (s_gpu.imm_count) {
+            draw_immediate();
+        } else if (s_gpu.inline_count) {
+            draw_inline_array();
+        } else if (s_gpu.da_only) {
+            uint32_t cnt = s_gpu.da_count;
+            if (cnt >= 3u) {
+                if ((s_backend->flags & NV2A_BACKEND_NO_TRIVIAL_IDX) && !nv2a_raw_batch_hook) {
+                    s_gpu.draws++;
+                    s_gpu.verts += cnt;
+                    s_vp.gen++;
+                    raw_batch_ex(s_gpu.da_start, cnt, 1);
+                } else {
+                    da_materialize();
+                    draw_primitive();
+                }
+            }
+        } else if (s_gpu.idx_count >= 3u) {
+            s_gpu.draws++;
+            s_gpu.verts += s_gpu.idx_count;
+            s_vp.gen++;
+            raw_batch();
+        }
+        s_gpu.prim = 0;
+        s_gpu.inline_count = 0;
+        s_gpu.imm_count = 0;
+        s_gpu.da_only = 0;
+        s_gpu.da_count = 0;
+        s_gpu.idx_count = 0;
+    }
+}
+
+/* Unified zero-overhead pushbuffer walk for raw GPU backends (called by nv2a_pb_scan).
+ * Returns 1 if executed, 0 to fall back to the legacy per-word scanner. */
+int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
+                     uint32_t *io_ret, int *io_in_call,
+                     uint32_t *out_words, uint32_t *out_jumps)
+{
+    const uint32_t PB_PHYS_MASK = 0x0FFFFFFCu;
+    const uint32_t PB_RAM_BYTES = 64u * 1024u * 1024u;
+    volatile uint32_t *dma_get;
+    uint32_t get, ret, words = 0, jumps = 0, unknown = 0, headers = 0;
+    int in_call;
+    uint64_t t_scan0;
+
+    if (!s_backend || !s_backend->draw_raw || s_reg_dirty_used || pb_verbose() || fs_on())
+        return 0;
+
+    pb_mclass_init();
+    dma_get = (volatile uint32_t *)((uint8_t *)mem + 0xFD800044u);
+    get = *io_get;
+    ret = *io_ret;
+    in_call = *io_in_call;
+    t_scan0 = pbp_now();
+
+    while (get != put) {
+        uint32_t w;
+        if (get >= PB_RAM_BYTES) {
+            get = put;
+            break;
+        }
+        w = *(const uint32_t *)(mem + (0x80000000u | get));
+        if (++words > 0x400000u || unknown > 64u) {
+            get = put;
+            break;
+        }
+        get = (get + 4u) & PB_PHYS_MASK;
+
+        /* Control words (jump / call / return). */
+        if ((w & 0xE0000003u) == 0x20000000u) {
+            uint32_t target = w & 0x1FFFFFFCu;
+            if (target >= PB_RAM_BYTES) { get = put; break; }
+            get = target;
+            jumps++;
+            continue;
+        }
+        if ((w & 3u) != 0u) {
+            uint32_t lo2 = w & 3u;
+            if (lo2 == 1u) {
+                uint32_t target = w & 0xFFFFFFFCu;
+                if (target >= PB_RAM_BYTES) { get = put; break; }
+                get = target;
+                jumps++;
+                continue;
+            }
+            if (lo2 == 2u) {
+                uint32_t target = w & 0xFFFFFFFCu;
+                if (target >= PB_RAM_BYTES) { get = put; break; }
+                ret = get;
+                in_call = 1;
+                get = target;
+                continue;
+            }
+            unknown++;
+            continue;
+        }
+        if ((w & 0xFFFF0003u) == 0x00020000u) {
+            if (in_call) {
+                get = ret;
+                in_call = 0;
+            }
+            continue;
+        }
+        if ((w & 0x00030000u) != 0u) {
+            unknown++;
+            continue;
+        }
+
+        /* Method packet. */
+        {
+            uint32_t count  = (w >> 18) & 0x7FFu;
+            uint32_t subch  = (w >> 13) & 7u;
+            uint32_t method =  w & 0x1FFCu;
+            int noninc = (w & 0xE0000000u) == 0x40000000u;
+            unknown = 0;
+            headers++;
+            if ((headers & 63u) == 0u)
+                *dma_get = get;
+            if (count == 0u)
+                continue;
+
+            if (subch == 0u && get + count * 4u <= PB_RAM_BYTES) {
+                const uint32_t *params = (const uint32_t *)(mem + (0x80000000u | get));
+                uint32_t slot = method >> 2;
+                uint32_t next_get = (get + count * 4u) & PB_PHYS_MASK;
+
+                /* 1. Pure register-shadow fast paths (no side effects!). */
+                if (!noninc) {
+                    if (count == 1u && !s_mclass[slot]) {
+                        s_reg[slot] = params[0];
+                        get = next_get;
+                        words += 1u;
+                        continue;
+                    }
+                    if (s_reg_only_run[slot] >= count) {
+                        memcpy(&s_reg[slot], params, (size_t)count * 4u);
+                        get = next_get;
+                        words += count;
+                        continue;
+                    }
+                } else if (!s_mclass[slot]) {
+                    s_reg[slot] = params[count - 1u];
+                    get = next_get;
+                    words += count;
+                    continue;
+                }
+
+                /* 2. Hot special packets handled inline. */
+                if (noninc) {
+                    if (method == NV097_ARRAY_ELEMENT16) {
+                        if (s_gpu.prim) {
+                            if (s_gpu.da_only) da_materialize();
+                            uint32_t n = count;
+                            uint32_t room = (NV_MAX_INDICES - s_gpu.idx_count) >> 1;
+                            uint32_t *dst = s_gpu.idx + s_gpu.idx_count;
+                            uint32_t lo = s_gpu.idx_min, hi = s_gpu.idx_max;
+                            if (n > room) n = room;
+                            for (uint32_t i = 0; i < n; i++) {
+                                uint32_t p = params[i];
+                                uint32_t a = p & 0xFFFFu, b = p >> 16;
+                                dst[i * 2u] = a;
+                                dst[i * 2u + 1u] = b;
+                                if (a < lo) lo = a;
+                                if (a > hi) hi = a;
+                                if (b < lo) lo = b;
+                                if (b > hi) hi = b;
+                            }
+                            s_gpu.idx_min = lo;
+                            s_gpu.idx_max = hi;
+                            s_gpu.idx_count += n * 2u;
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method == 0x1808u) { /* ARRAY_ELEMENT32 */
+                        if (s_gpu.prim) {
+                            if (s_gpu.da_only) da_materialize();
+                            uint32_t n = count;
+                            uint32_t room = NV_MAX_INDICES - s_gpu.idx_count;
+                            uint32_t *dst = s_gpu.idx + s_gpu.idx_count;
+                            uint32_t lo = s_gpu.idx_min, hi = s_gpu.idx_max;
+                            if (n > room) n = room;
+                            for (uint32_t i = 0; i < n; i++) {
+                                uint32_t v = params[i];
+                                dst[i] = v;
+                                if (v < lo) lo = v;
+                                if (v > hi) hi = v;
+                            }
+                            s_gpu.idx_min = lo;
+                            s_gpu.idx_max = hi;
+                            s_gpu.idx_count += n;
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method == NV097_INLINE_ARRAY) {
+                        if (s_gpu.prim) {
+                            uint32_t n = count;
+                            uint32_t room = NV_MAX_INLINE - s_gpu.inline_count;
+                            if (n > room) n = room;
+                            memcpy(s_gpu.inline_buf + s_gpu.inline_count, params, (size_t)n * 4u);
+                            s_gpu.inline_count += n;
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method == NV097_DRAW_ARRAYS) {
+                        for (uint32_t i = 0; i < count; i++)
+                            pb_draw_arrays_add(params[i]);
+                        get = next_get; words += count; continue;
+                    }
+                    if (method == NV097_SET_BEGIN_END) {
+                        for (uint32_t i = 0; i < count; i++) {
+                            s_reg[slot] = params[i];
+                            pb_begin_end_fast(params[i]);
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                } else {
+                    /* Increasing packets. */
+                    if (method == NV097_SET_BEGIN_END && count == 1u) {
+                        uint32_t p = params[0];
+                        s_reg[slot] = p;
+                        pb_begin_end_fast(p);
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method == NV097_SET_TRANSFORM_CONSTANT_LOAD && count == 1u) {
+                        s_reg[slot] = params[0];
+                        s_vp.const_load = params[0];
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method == NV097_SET_TRANSFORM_PROGRAM_START && count == 1u) {
+                        uint32_t p = params[0];
+                        s_reg[slot] = p;
+                        if (s_vp.prog_start != p) {
+                            s_vp.prog_start = p;
+                            s_vp.gen++;
+                            s_vp.prog_gen++;
+                        }
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method == NV097_SET_TRANSFORM_PROGRAM_LOAD && count == 1u) {
+                        s_reg[slot] = params[0];
+                        s_vp.prog_load = params[0];
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method == NV097_DRAW_ARRAYS && count == 1u) {
+                        pb_draw_arrays_add(params[0]);
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method == 0x0100u && count == 1u) {
+                        uint32_t p = params[0];
+                        s_reg[slot] = p;
+                        if (p != 0u) {
+                            *dma_get = get;
+                            nv2a_pb_exec_method(0u, 0x0100u, p);
+                        }
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method == 0x1D70u && count == 1u) {
+                        uint32_t p = params[0];
+                        *dma_get = get;
+                        s_reg[slot] = p;
+                        s_vtx_epoch++;
+                        if (s_sem_va)
+                            *(volatile uint32_t *)((uint8_t *)mem + s_sem_va) = p;
+                        get = next_get; words += 1u; continue;
+                    }
+                    if (method >= NV097_SET_TRANSFORM_CONSTANT &&
+                        method + count * 4u <= NV097_SET_TRANSFORM_CONSTANT + 0x80u) {
+                        uint32_t cs = (method - NV097_SET_TRANSFORM_CONSTANT) >> 2;
+                        int changed = 0;
+                        for (uint32_t i = 0; i < count; i++, cs++) {
+                            if (s_vp.const_load < VP_CONSTS) {
+                                uint32_t c = cs & 3u, cur;
+                                memcpy(&cur, &s_vp.c[s_vp.const_load][c], 4);
+                                if (cur != params[i]) {
+                                    memcpy(&s_vp.c[s_vp.const_load][c], &params[i], 4);
+                                    changed = 1;
+                                }
+                            }
+                            if ((cs & 3u) == 3u)
+                                s_vp.const_load++;
+                        }
+                        if (changed) {
+                            s_vp.gen++;
+                            s_vp.const_gen++;
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method >= NV097_SET_TRANSFORM_PROGRAM &&
+                        method + count * 4u <= NV097_SET_TRANSFORM_PROGRAM + 0x80u) {
+                        uint32_t ps = (method - NV097_SET_TRANSFORM_PROGRAM) >> 2;
+                        int changed = 0;
+                        for (uint32_t i = 0; i < count; i++, ps++) {
+                            if (s_vp.prog_load < VP_SLOTS) {
+                                uint32_t c = ps & 3u;
+                                if (s_vp.prog[s_vp.prog_load][c] != params[i]) {
+                                    s_vp.prog[s_vp.prog_load][c] = params[i];
+                                    changed = 1;
+                                }
+                            }
+                            if ((ps & 3u) == 3u)
+                                s_vp.prog_load++;
+                        }
+                        if (changed) {
+                            s_vp.gen++;
+                            s_vp.prog_gen++;
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET &&
+                        method + count * 4u <= NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4u) {
+                        uint32_t a0 = (method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
+                        for (uint32_t i = 0; i < count; i++) {
+                            uint32_t p = params[i];
+                            s_reg[slot + i] = p;
+                            s_gpu.attr[a0 + i].offset = dma_resolve(p);
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT &&
+                        method + count * 4u <= NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4u) {
+                        uint32_t a0 = (method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
+                        for (uint32_t i = 0; i < count; i++) {
+                            uint32_t p = params[i];
+                            VertexAttr *a = &s_gpu.attr[a0 + i];
+                            s_reg[slot + i] = p;
+                            a->type = p & 0x0Fu;
+                            a->size = (p >> 4) & 0x0Fu;
+                            if (a->size == 7u) a->size = 3u;
+                            a->stride = (p >> 8) & 0xFFu;
+                        }
+                        get = next_get; words += count; continue;
+                    }
+                    if (method >= NV097_SET_COMPOSITE_MATRIX_FIRST &&
+                        method + count * 4u <= NV097_SET_COMPOSITE_MATRIX_LAST + 4u) {
+                        uint32_t k0 = (method - NV097_SET_COMPOSITE_MATRIX_FIRST) >> 2;
+                        memcpy(&s_reg[slot], params, (size_t)count * 4u);
+                        memcpy(&s_gpu.composite[k0], params, (size_t)count * 4u);
+                        s_gpu.composite_set = 1;
+                        get = next_get; words += count; continue;
+                    }
+                    if (method >= NV097_SET_VIEWPORT_OFFSET_FIRST &&
+                        method + count * 4u <= NV097_SET_VIEWPORT_OFFSET_LAST + 4u) {
+                        uint32_t k0 = (method - NV097_SET_VIEWPORT_OFFSET_FIRST) >> 2;
+                        memcpy(&s_reg[slot], params, (size_t)count * 4u);
+                        memcpy(&s_gpu.vp_offset[k0], params, (size_t)count * 4u);
+                        memcpy(&s_vp.c[0x3B][k0], params, (size_t)count * 4u);
+                        s_vp.gen++;
+                        s_vp.const_gen++;
+                        get = next_get; words += count; continue;
+                    }
+                    if (method >= NV097_SET_VIEWPORT_SCALE_FIRST &&
+                        method + count * 4u <= NV097_SET_VIEWPORT_SCALE_LAST + 4u) {
+                        uint32_t k0 = (method - NV097_SET_VIEWPORT_SCALE_FIRST) >> 2;
+                        memcpy(&s_reg[slot], params, (size_t)count * 4u);
+                        memcpy(&s_vp.c[0x3A][k0], params, (size_t)count * 4u);
+                        s_vp.gen++;
+                        s_vp.const_gen++;
+                        get = next_get; words += count; continue;
+                    }
+                    if (method == NV097_SET_TRANSFORM_EXEC_MODE && count == 1u) {
+                        s_reg[slot] = params[0];
+                        s_gpu.xform_mode = params[0];
+                        get = next_get; words += 1u; continue;
+                    }
+                }
+            }
+
+            /* 3. Cold / mixed / non-subch0 fallback (rare: clear, flip, surface, blit, immediate). */
+            *dma_get = get;
+            for (uint32_t i = 0; i < count && get < PB_RAM_BYTES; i++) {
+                uint32_t m = noninc ? method : (method + i * 4u);
+                uint32_t p = *(const uint32_t *)(mem + (0x80000000u | get));
+                if (subch == 0u && !s_mclass[(m & 0x1FFCu) >> 2]) {
+                    s_reg[(m & 0x1FFCu) >> 2] = p;
+                } else {
+                    if (subch == 0u && (m == 0x0100u || m == 0x0130u || m == 0x1D70u))
+                        *dma_get = get;
+                    nv2a_pb_exec_method(subch, m, p);
+                }
+                get = (get + 4u) & PB_PHYS_MASK;
+                words++;
+            }
+        }
+    }
+
+    *dma_get = get;
+    *io_get = get;
+    *io_ret = ret;
+    *io_in_call = in_call;
+    *out_words = words;
+    *out_jumps = jumps;
+#ifdef __SWITCH__
+    nv2a_pb_prof_add_scan(pbp_now() - t_scan0, 0, 0, words, 0, 0, headers, 0);
+#endif
+    return 1;
+}
+
+/* Fast bulk path for streaming vertex/index/constant packets (called by nv2a_pb_scan.c).
+ * Returns 1 if handled in bulk, 0 to fall back to per-word nv2a_pb_exec_method(). */
+int nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, int noninc,
+                      uint32_t count, const uint32_t *params)
+{
+    uint32_t i;
+    if (subch != 0 || s_fs.on > 0)
+        return 0;
+
+    if (noninc) {
+        if (method == NV097_ARRAY_ELEMENT16) {
+            if (s_gpu.prim) {
+                if (s_gpu.da_only) da_materialize();
+                uint32_t n = count;
+                uint32_t room = (NV_MAX_INDICES - s_gpu.idx_count) >> 1;
+                uint32_t *dst = s_gpu.idx + s_gpu.idx_count;
+                uint32_t lo = s_gpu.idx_min, hi = s_gpu.idx_max;
+                if (n > room) n = room;
+                for (i = 0; i < n; i++) {
+                    uint32_t p = params[i];
+                    uint32_t a = p & 0xFFFFu, b = p >> 16;
+                    dst[i * 2u]      = a;
+                    dst[i * 2u + 1u] = b;
+                    if (a < lo) lo = a;
+                    if (a > hi) hi = a;
+                    if (b < lo) lo = b;
+                    if (b > hi) hi = b;
+                }
+                s_gpu.idx_min = lo;
+                s_gpu.idx_max = hi;
+                s_gpu.idx_count += n * 2u;
+            }
+            return 1;
+        }
+        if (method == 0x1808u) { /* ARRAY_ELEMENT32 */
+            if (s_gpu.prim) {
+                if (s_gpu.da_only) da_materialize();
+                uint32_t n = count;
+                uint32_t room = NV_MAX_INDICES - s_gpu.idx_count;
+                uint32_t *dst = s_gpu.idx + s_gpu.idx_count;
+                uint32_t lo = s_gpu.idx_min, hi = s_gpu.idx_max;
+                if (n > room) n = room;
+                for (i = 0; i < n; i++) {
+                    uint32_t v = params[i];
+                    dst[i] = v;
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+                s_gpu.idx_min = lo;
+                s_gpu.idx_max = hi;
+                s_gpu.idx_count += n;
+            }
+            return 1;
+        }
+        if (method == NV097_INLINE_ARRAY) {
+            if (s_gpu.prim) {
+                uint32_t n = count;
+                uint32_t room = NV_MAX_INLINE - s_gpu.inline_count;
+                if (n > room) n = room;
+                memcpy(s_gpu.inline_buf + s_gpu.inline_count, params, (size_t)n * 4u);
+                s_gpu.inline_count += n;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    /* Increasing packets: transform constants (0x0B80..0x0BFC) and programs (0x0B00..0x0B7C). */
+    if (method >= NV097_SET_TRANSFORM_CONSTANT &&
+        method + count * 4u <= NV097_SET_TRANSFORM_CONSTANT + 0x80u) {
+        uint32_t slot = (method - NV097_SET_TRANSFORM_CONSTANT) >> 2;
+        int changed = 0;
+        for (i = 0; i < count; i++, slot++) {
+            if (s_vp.const_load < VP_CONSTS) {
+                uint32_t c = slot & 3u, cur;
+                memcpy(&cur, &s_vp.c[s_vp.const_load][c], 4);
+                if (cur != params[i]) {
+                    memcpy(&s_vp.c[s_vp.const_load][c], &params[i], 4);
+                    changed = 1;
+                }
+            }
+            if ((slot & 3u) == 3u)
+                s_vp.const_load++;
+        }
+        if (changed) {
+            s_vp.gen++;
+            s_vp.const_gen++;
+        }
+        return 1;
+    }
+    if (method >= NV097_SET_TRANSFORM_PROGRAM &&
+        method + count * 4u <= NV097_SET_TRANSFORM_PROGRAM + 0x80u) {
+        uint32_t slot = (method - NV097_SET_TRANSFORM_PROGRAM) >> 2;
+        int changed = 0;
+        for (i = 0; i < count; i++, slot++) {
+            if (s_vp.prog_load < VP_SLOTS) {
+                uint32_t c = slot & 3u;
+                if (s_vp.prog[s_vp.prog_load][c] != params[i]) {
+                    s_vp.prog[s_vp.prog_load][c] = params[i];
+                    changed = 1;
+                }
+            }
+            if ((slot & 3u) == 3u)
+                s_vp.prog_load++;
+        }
+        if (changed) {
+            s_vp.gen++;
+            s_vp.prog_gen++;
+        }
+        return 1;
     }
     return 0;
 }
@@ -4492,11 +5286,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.idx_count = 0;
             s_gpu.inline_count = 0;
             s_gpu.imm_count = 0;
+            s_gpu.da_only = 0;
+            s_gpu.da_count = 0;
+            s_gpu.idx_min = 0xFFFFFFFFu;
+            s_gpu.idx_max = 0;
         } else {
             /* Three ways a batch can have arrived, and only one is in use at
              * a time: vertices completed by SET_VERTEX4F, a payload written
              * with INLINE_ARRAY, or indices into the title's own arrays. */
             s_fs.ends++;
+            if (s_gpu.da_only)
+                da_materialize();
             if (s_gpu.imm_count)
                 s_fs.imm++, draw_immediate();
             else if (s_gpu.inline_count)
@@ -4506,6 +5306,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.prim = 0;
             s_gpu.inline_count = 0;
             s_gpu.imm_count = 0;
+            s_gpu.da_only = 0;
+            s_gpu.da_count = 0;
         }
         break;
 
@@ -4517,35 +5319,34 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
 
     case NV097_DRAW_ARRAYS: {
-        /* The method this title actually draws with, and the reason the
-         * executor reported zero draws while geometry was being submitted the
-         * whole time: BEGIN_END arrived, END arrived, and in between came a
-         * run description rather than the index list the draw path wanted, so
-         * every batch ended with idx_count == 0 and was dropped in silence.
-         *
-         * Expanded into indices because that is what the rasteriser consumes,
-         * and an implicit run is just the indices start..start+count-1. */
-        uint32_t start = param & 0x00FFFFFFu;
-        uint32_t count = ((param >> 24) & 0xFFu) + 1u;
-        uint32_t i;
-
-        if (!s_gpu.prim)
-            break;
-        for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
-            s_gpu.idx[s_gpu.idx_count++] = start + i;
+        pb_draw_arrays_add(param);
         break;
     }
 
     case NV097_ARRAY_ELEMENT16:
         /* Two 16-bit indices per parameter word. */
-        if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
+        if (s_gpu.prim) {
+            if (s_gpu.da_only) da_materialize();
+            if (s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
+                uint32_t a = param & 0xFFFFu, b = param >> 16;
+                s_gpu.idx[s_gpu.idx_count++] = a;
+                s_gpu.idx[s_gpu.idx_count++] = b;
+                if (a < s_gpu.idx_min) s_gpu.idx_min = a;
+                if (a > s_gpu.idx_max) s_gpu.idx_max = a;
+                if (b < s_gpu.idx_min) s_gpu.idx_min = b;
+                if (b > s_gpu.idx_max) s_gpu.idx_max = b;
+            }
         }
         break;
     case 0x1808:                            /* ARRAY_ELEMENT32: one index */
-        if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
-            s_gpu.idx[s_gpu.idx_count++] = param;
+        if (s_gpu.prim) {
+            if (s_gpu.da_only) da_materialize();
+            if (s_gpu.idx_count < NV_MAX_INDICES) {
+                s_gpu.idx[s_gpu.idx_count++] = param;
+                if (param < s_gpu.idx_min) s_gpu.idx_min = param;
+                if (param > s_gpu.idx_max) s_gpu.idx_max = param;
+            }
+        }
         break;
     case NV097_SET_TEXTURE_OFFSET:
         /* A texture offset is a DMA-object offset, exactly like a surface or a
@@ -4579,7 +5380,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             nv2a_pb_exec_report();
         return;
 
-    case NV097_FLIP_STALL:
+    case NV097_FLIP_STALL: {
+        uint64_t tf0 = pbp_now(), tf1, tf2;
         if (InterlockedCompareExchange(&s_flip_hooked, 0, 0)) {
             /* PGRAPH holds here while the buffer it is about to draw into is
              * the one being read (read == write), until the driver retires a
@@ -4617,6 +5419,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.flip_read = s_gpu.flip_write;
             flip_wait_vblank();
         }
+        tf1 = pbp_now();
+        s_pbp.t_flip_wait += tf1 - tf0;
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
@@ -4639,8 +5443,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             }
         }
         fs_report();
+        tf1 = pbp_now();
         if (s_backend && s_backend->flip)
             s_backend->flip();
+        tf2 = pbp_now();
+        s_pbp.t_flip_be += tf2 - tf1;
         if (pb_verbose()) {
             static unsigned n;
             if (n++ < 8) {
@@ -4650,6 +5457,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             }
         }
         return;
+    }
 
     case NV097_SET_TEXTURE_FORMAT:
         s_gpu.tex.color = (param >> 8) & 0xFF;

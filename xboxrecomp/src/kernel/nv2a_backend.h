@@ -197,7 +197,13 @@ int nv2a_backend_prepare(void);
 
 /* draw_raw takes attributes in their stored format (Nv2aRawBatch.attr_direct).
  * RECOMP_GL_DIRECT=0 turns it off at run time. */
-#define NV2A_BACKEND_RAW_DIRECT 0x1u
+#define NV2A_BACKEND_RAW_DIRECT     0x1u
+/* Skip CPU bbox frustum culling by default (RECOMP_CULL=1 still enables it).
+ * Native GPU backends (e.g. Deko3D) draw far faster than CPU bbox scans. */
+#define NV2A_BACKEND_NO_CULL        0x2u
+/* Allow draw_raw to receive index_count == 0, indices == NULL for strictly
+ * sequential 0..vertex_count-1 batches (INLINE_ARRAY / contiguous DRAW_ARRAYS). */
+#define NV2A_BACKEND_NO_TRIVIAL_IDX 0x4u
 
 /* Optional, set by the game project: sees every raw batch just before the
  * back end gets it and may change it. attrs is rb->attrs, writable; an

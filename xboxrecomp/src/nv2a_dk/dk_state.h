@@ -19,6 +19,7 @@ uint32_t      dk_conv_color_mask(uint32_t nv_mask);
 
 /* Build Deko3D state blocks directly from the NV2A method shadow `r`. */
 void dk_state_from_regs(const uint32_t *r,
+                        int has_depth,
                         DkRasterizerState *rast,
                         DkDepthStencilState *ds,
                         DkColorState *col,

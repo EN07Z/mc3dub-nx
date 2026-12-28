@@ -1,43 +1,76 @@
 /*
  * dk_surf.c -- Render target & per-zeta Z24S8 depth buffer cache for Deko3D.
+ *
+ * Matches nv2a_gl.c surface sizing semantics:
+ *   - w = pitch ? pitch / bpp : width; w = max(w, clip_x + width); h = clip_y + height.
+ *   - Sub-clips (such as MC3's 175x451 race minimap or 128x128 clears) NEVER shrink
+ *     an existing surface's (w, h, pw, ph); only larger clips grow it.
+ *   - Depth buffers are keyed by (va, pw, ph) so reusing a zeta VA at another size
+ *     does not clobber the main scene's Z buffer.
+ *   - 64-bit bloom filters reject non-surface guest texture VAs in O(1).
  */
 #include "dk_surf.h"
 
 #include <stdio.h>
 #include <string.h>
 
+static inline uint64_t va_bloom_bit(uint32_t va)
+{
+    return 1ull << ((va >> 12) & 63u);
+}
+
+static void rebuild_blooms(DkSurfCache *sc)
+{
+    uint32_t i;
+    uint64_t cb = 0, db = 0;
+    for (i = 0; i < sc->count; i++) {
+        if (sc->surfs[i].alloc_pw == 0)
+            continue;
+        if (sc->surfs[i].is_depth)
+            db |= va_bloom_bit(sc->surfs[i].va);
+        else
+            cb |= va_bloom_bit(sc->surfs[i].va);
+    }
+    sc->color_bloom = cb;
+    sc->depth_bloom = db;
+}
+
 void dk_surf_cache_init(DkSurfCache *sc, DkDevice dev, DkImgPool *img_pool,
-                        DkTexCache *tex_cache, float scale, int square)
+                        DkTexCache *tex_cache, float scale, float small_scale, int square)
 {
     memset(sc, 0, sizeof(*sc));
     sc->dev = dev;
     sc->img_pool = img_pool;
     sc->tex_cache = tex_cache;
     sc->scale = (scale >= 0.5f && scale <= 5.0f) ? scale : 1.0f;
+    sc->small_scale = (small_scale > 0.0f && small_scale < sc->scale) ? small_scale : 0.0f;
     sc->square = square;
 }
 
-static void calc_phys(const DkSurfCache *sc, uint32_t w, uint32_t h,
+static void calc_phys(const DkSurfCache *sc, uint32_t w, uint32_t h, uint32_t aa_sx,
                       uint32_t *pw, uint32_t *ph)
 {
-    float sx = sc->scale, sy = sc->scale;
-    if (sc->square && w == 720u && h == 480u) {
-        /* Anamorphic 16:9 -> square pixels (e.g. 1.5 -> 1280x720). */
-        sx = sc->scale * (16.0f / 9.0f) / (720.0f / 480.0f);
-    }
-    *pw = (uint32_t)((float)w * sx + 0.5f);
-    *ph = (uint32_t)((float)h * sy + 0.5f);
-    if (*pw < 1) *pw = 1;
-    if (*ph < 1) *ph = 1;
-    if (*pw > 4096) *pw = 4096;
-    if (*ph > 4096) *ph = 4096;
+    double kx = sc->scale, ky = sc->scale;
+    if (sc->small_scale > 0.0f && w < 512u && sc->small_scale < sc->scale)
+        kx = ky = sc->small_scale;
+    if (sc->square && aa_sx <= 1u && w >= 512u && h >= 400u && h <= 576u)
+        kx *= (w > 640u) ? (32.0 / 27.0) : (4.0 / 3.0);
+    if ((double)w * kx > 4096.0) kx = 4096.0 / (double)w;
+    if ((double)h * ky > 4096.0) ky = 4096.0 / (double)h;
+    *pw = (uint32_t)((double)w * kx + 0.5);
+    *ph = (uint32_t)((double)h * ky + 0.5);
+    if (*pw < 1u) *pw = 1u;
+    if (*ph < 1u) *ph = 1u;
 }
 
 DkSurf *dk_surf_find_by_va(DkSurfCache *sc, uint32_t va)
 {
     uint32_t i;
+    uint64_t bit = va_bloom_bit(va);
+    if (!((sc->color_bloom | sc->depth_bloom) & bit))
+        return NULL;
     for (i = 0; i < sc->count; i++) {
-        if (sc->surfs[i].va == va)
+        if (sc->surfs[i].va == va && sc->surfs[i].alloc_pw)
             return &sc->surfs[i];
     }
     return NULL;
@@ -46,8 +79,10 @@ DkSurf *dk_surf_find_by_va(DkSurfCache *sc, uint32_t va)
 DkSurf *dk_surf_find_color_by_va(DkSurfCache *sc, uint32_t va)
 {
     uint32_t i;
+    if (!(sc->color_bloom & va_bloom_bit(va)))
+        return NULL;
     for (i = 0; i < sc->count; i++) {
-        if (!sc->surfs[i].is_depth && sc->surfs[i].va == va)
+        if (!sc->surfs[i].is_depth && sc->surfs[i].va == va && sc->surfs[i].alloc_pw)
             return &sc->surfs[i];
     }
     return NULL;
@@ -56,70 +91,90 @@ DkSurf *dk_surf_find_color_by_va(DkSurfCache *sc, uint32_t va)
 DkSurf *dk_surf_find_depth_by_va(DkSurfCache *sc, uint32_t va)
 {
     uint32_t i;
+    DkSurf *best = NULL;
+    if (!(sc->depth_bloom & va_bloom_bit(va)))
+        return NULL;
+    /* Return the most recently drawn depth buffer at this VA (matches nv2a_gl.c depth_as_color). */
     for (i = 0; i < sc->count; i++) {
-        if (sc->surfs[i].is_depth && sc->surfs[i].va == va)
-            return &sc->surfs[i];
+        DkSurf *s = &sc->surfs[i];
+        if (s->is_depth && s->va == va && s->alloc_pw) {
+            if (!best || s->drawn_seq >= best->drawn_seq)
+                best = s;
+        }
     }
-    return NULL;
+    return best;
 }
 
-DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_va)
+DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_va,
+                          uint32_t frame_id, int *out_fresh)
 {
-    uint32_t w = s->width ? s->width : 720u;
-    uint32_t h = s->height ? s->height : 480u;
+    uint32_t bpp = s->bytes_per_pixel ? s->bytes_per_pixel : 4u;
+    uint32_t w = s->pitch ? (s->pitch / bpp) : s->width;
+    uint32_t h = s->clip_y + s->height;
+    uint32_t aa_sx = s->aa_sx ? s->aa_sx : 1u;
+    uint32_t aa_sy = s->aa_sy ? s->aa_sy : 1u;
     uint32_t pw, ph, i;
     DkSurf *sf = NULL;
     DkImageLayoutMaker lm;
     DkImageLayout layout;
     uint32_t off;
+    int evicted = 0;
 
-    calc_phys(sc, w, h, &pw, &ph);
-    /* Look up by VA alone (matching nv2a_gl.c surf_get): MC3 re-clips the
-     * same surface VA (e.g. 0x82FE2000 512x512 -> 512x280 -> 512x112). */
-    for (i = 0; i < sc->count; i++) {
-        if (!sc->surfs[i].is_depth && sc->surfs[i].va == color_va) {
-            sf = &sc->surfs[i];
-            break;
+    if (out_fresh) *out_fresh = 0;
+    if (w < s->clip_x + s->width) w = s->clip_x + s->width;
+    if (!w || !h || !color_va)
+        return NULL;
+
+    /* Look up existing color surface by VA alone. */
+    if (sc->color_bloom & va_bloom_bit(color_va)) {
+        for (i = 0; i < sc->count; i++) {
+            if (!sc->surfs[i].is_depth && sc->surfs[i].va == color_va && sc->surfs[i].alloc_pw) {
+                sf = &sc->surfs[i];
+                break;
+            }
         }
     }
+
+    /* Exact nv2a_gl.c surf_get rule: a clip that fits uses the surface AS-IS
+     * (NEVER shrinking w, h, pw, ph -- fixes MC3's 175x451 race minimap!). */
+    if (sf && sf->w >= w && sf->h >= h) {
+        uint32_t cw = (s->clip_x + s->width < sf->w) ? (s->clip_x + s->width) : sf->w;
+        sf->last_used = frame_id;
+        if (sf->vw_frame != frame_id || cw > sf->vw)
+            sf->vw = cw;
+        sf->vw_frame = frame_id;
+        return sf;
+    }
+
+    /* Grow to cover both existing and new dimensions. */
     if (sf) {
-        if (pw <= sf->alloc_pw && ph <= sf->alloc_ph) {
-            sf->w = w;
-            sf->h = h;
-            /* Preserve full drawn size across transient sub-clip clears (e.g. 128x128 alpha clear). */
-            if (w >= sf->vw && h >= sf->vh) {
-                sf->vw = w;
-                sf->vh = h;
-            }
-            sf->pw = pw;
-            sf->ph = ph;
-            sf->aa_sx = s->aa_sx ? s->aa_sx : 1;
-            sf->aa_sy = s->aa_sy ? s->aa_sy : 1;
-            return sf;
-        }
-        /* Grow in-place if the title asks for a larger clip at the same VA. */
-        if (sf->alloc_pw > pw) pw = sf->alloc_pw;
-        if (sf->alloc_ph > ph) ph = sf->alloc_ph;
-    } else {
+        if (sf->w > w) w = sf->w;
+        if (sf->h > h) h = sf->h;
+    }
+
+    calc_phys(sc, w, h, aa_sx, &pw, &ph);
+
+    if (!sf) {
         if (sc->count >= DK_MAX_SURFS) {
             uint32_t oldest = 0, j;
             for (j = 1; j < sc->count; j++) {
-                if (sc->surfs[j].drawn_seq < sc->surfs[oldest].drawn_seq)
+                if (sc->surfs[j].last_used < sc->surfs[oldest].last_used)
                     oldest = j;
             }
-            fprintf(stderr, "  [DK] surf cache full (%u); evicting va=0x%08X\n",
-                    DK_MAX_SURFS, sc->surfs[oldest].va);
+            fprintf(stderr, "  [DK] surf cache full (%u); evicting va=0x%08X (depth=%d)\n",
+                    DK_MAX_SURFS, sc->surfs[oldest].va, sc->surfs[oldest].is_depth);
             sf = &sc->surfs[oldest];
             if (sf->img_bytes > 0)
                 dk_img_pool_defer_free(sc->img_pool, sf->img_off, sf->img_bytes);
+            {
+                uint32_t keep_desc = sf->desc_id;
+                uint32_t keep_zdesc = sf->z_desc_id;
+                memset(sf, 0, sizeof(*sf));
+                sf->desc_id = keep_desc ? keep_desc : dk_tex_alloc_desc(sc->tex_cache);
+                sf->z_desc_id = keep_zdesc;
+            }
             sf->va = color_va;
-            sf->alloc_pw = 0;
-            sf->alloc_ph = 0;
-            sf->img_bytes = 0;
-            sf->drawn_seq = 0;
-            sf->cload_seq = 0;
-            if (!sf->desc_id)
-                sf->desc_id = dk_tex_alloc_desc(sc->tex_cache);
+            evicted = 1;
         } else {
             sf = &sc->surfs[sc->count++];
             memset(sf, 0, sizeof(*sf));
@@ -155,50 +210,83 @@ DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_
     dk_tex_write_img_desc(sc->tex_cache, sf->desc_id, &sf->color_view);
     sf->w = w;
     sf->h = h;
-    sf->vw = w;
-    sf->vh = h;
+    {
+        uint32_t cw = (s->clip_x + s->width < w) ? (s->clip_x + s->width) : w;
+        sf->vw = cw;
+        sf->vw_frame = frame_id;
+    }
     sf->pw = pw;
     sf->ph = ph;
     sf->alloc_pw = pw;
     sf->alloc_ph = ph;
-    sf->aa_sx = s->aa_sx ? s->aa_sx : 1;
-    sf->aa_sy = s->aa_sy ? s->aa_sy : 1;
+    sf->aa_sx = aa_sx;
+    sf->aa_sy = aa_sy;
     sf->is_depth = 0;
-    fprintf(stderr, "  [DK] color surface 0x%08X %ux%u -> %ux%u\n", color_va, w, h, pw, ph);
+    sf->drawn_seq = 0;
+    sf->edge_seq = 0;
+    sf->last_used = frame_id;
+    if (evicted)
+        rebuild_blooms(sc);
+    else
+        sc->color_bloom |= va_bloom_bit(color_va);
+    if (out_fresh) *out_fresh = 1;
+    fprintf(stderr, "  [DK] color surface 0x%08X %ux%u (aa %ux%u) -> %ux%u\n",
+            color_va, w, h, aa_sx, aa_sy, pw, ph);
     return sf;
 }
 
-DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va, uint32_t w, uint32_t h,
-                          uint32_t pw, uint32_t ph)
+DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va,
+                          uint32_t lw, uint32_t lh, uint32_t ax, uint32_t ay,
+                          uint32_t pw, uint32_t ph, uint32_t frame_id, int *out_fresh)
 {
     uint32_t i;
     DkSurf *sf = NULL;
     DkImageLayoutMaker lm;
     DkImageLayout layout;
     uint32_t off;
+    int evicted = 0;
 
-    for (i = 0; i < sc->count; i++) {
-        if (sc->surfs[i].is_depth && sc->surfs[i].va == zeta_va) {
-            sf = &sc->surfs[i];
-            break;
+    if (out_fresh) *out_fresh = 0;
+    if (!zeta_va || !pw || !ph)
+        return NULL;
+
+    /* Key depth buffers by (va, pw, ph) (matching nv2a_gl.c depth_get). */
+    if (sc->depth_bloom & va_bloom_bit(zeta_va)) {
+        for (i = 0; i < sc->count; i++) {
+            DkSurf *c = &sc->surfs[i];
+            if (c->is_depth && c->va == zeta_va && c->pw == pw && c->ph == ph && c->alloc_pw) {
+                c->lw = lw;
+                c->lh = lh;
+                c->ax = ax ? ax : 1u;
+                c->ay = ay ? ay : 1u;
+                c->last_used = frame_id;
+                return c;
+            }
         }
     }
-    if (sf) {
-        if (pw <= sf->alloc_pw && ph <= sf->alloc_ph) {
-            sf->w = w;
-            sf->h = h;
-            sf->pw = pw;
-            sf->ph = ph;
-            return sf;
+
+    if (sc->count >= DK_MAX_SURFS) {
+        uint32_t oldest = 0, j;
+        for (j = 1; j < sc->count; j++) {
+            if (sc->surfs[j].last_used < sc->surfs[oldest].last_used)
+                oldest = j;
         }
-        if (sf->alloc_pw > pw) pw = sf->alloc_pw;
-        if (sf->alloc_ph > ph) ph = sf->alloc_ph;
+        fprintf(stderr, "  [DK] surf cache full (%u); evicting va=0x%08X for depth 0x%08X %ux%u\n",
+                DK_MAX_SURFS, sc->surfs[oldest].va, zeta_va, pw, ph);
+        sf = &sc->surfs[oldest];
+        if (sf->img_bytes > 0)
+            dk_img_pool_defer_free(sc->img_pool, sf->img_off, sf->img_bytes);
+        {
+            uint32_t keep_desc = sf->desc_id;
+            uint32_t keep_zdesc = sf->z_desc_id;
+            memset(sf, 0, sizeof(*sf));
+            sf->desc_id = keep_desc;
+            sf->z_desc_id = keep_zdesc ? keep_zdesc : dk_tex_alloc_desc(sc->tex_cache);
+        }
+        sf->va = zeta_va;
+        sf->is_depth = 1;
+        evicted = 1;
     } else {
-        if (sc->count >= DK_MAX_SURFS) {
-            fprintf(stderr, "  [DK] surf cache full (%u) for depth va=0x%08X\n",
-                    DK_MAX_SURFS, zeta_va);
-            return NULL;
-        }
         sf = &sc->surfs[sc->count++];
         memset(sf, 0, sizeof(*sf));
         sf->va = zeta_va;
@@ -206,10 +294,12 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va, uint32_t w, uint32_
         sf->z_desc_id = dk_tex_alloc_desc(sc->tex_cache);
     }
 
+    /* Omit HwCompression on Z24S8 so the texture unit can sample depth directly
+     * in zconv_pass on real Tegra X1 hardware without depth decompression hazards. */
     dkImageLayoutMakerDefaults(&lm, sc->dev);
     lm.type = DkImageType_2D;
     lm.format = DkImageFormat_Z24S8;
-    lm.flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
+    lm.flags = DkImageFlags_UsageRender;
     lm.dimensions[0] = pw;
     lm.dimensions[1] = ph;
     lm.mipLevels = 1;
@@ -217,13 +307,11 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va, uint32_t w, uint32_
     dkImageLayoutInitialize(&layout, &lm);
     {
         uint32_t sz = (uint32_t)dkImageLayoutGetSize(&layout);
-        if (sf->img_bytes > 0)
-            dk_img_pool_defer_free(sc->img_pool, sf->img_off, sf->img_bytes);
         off = dk_img_pool_alloc(sc->img_pool, sz, dkImageLayoutGetAlignment(&layout));
         if (off == UINT32_MAX) {
             fprintf(stderr, "  [DK] out of image pool for depth surface 0x%08X %ux%u\n",
                     zeta_va, pw, ph);
-            return sf->alloc_pw ? sf : NULL;
+            return NULL;
         }
         sf->img_off = off;
         sf->img_bytes = sz;
@@ -233,12 +321,24 @@ DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va, uint32_t w, uint32_
     dkImageViewDefaults(&sf->depth_sample_view, &sf->depth_img);
     sf->depth_sample_view.dsSource = DkDsSource_Depth;
     dk_tex_write_img_desc(sc->tex_cache, sf->z_desc_id, &sf->depth_sample_view);
-    sf->w = w;
-    sf->h = h;
+    sf->w = lw;
+    sf->h = lh;
+    sf->lw = lw;
+    sf->lh = lh;
+    sf->ax = ax ? ax : 1u;
+    sf->ay = ay ? ay : 1u;
     sf->pw = pw;
     sf->ph = ph;
     sf->alloc_pw = pw;
     sf->alloc_ph = ph;
-    fprintf(stderr, "  [DK] depth surface 0x%08X %ux%u -> %ux%u (Z24S8)\n", zeta_va, w, h, pw, ph);
+    sf->drawn_seq = 0;
+    sf->cload_seq = 0;
+    sf->last_used = frame_id;
+    if (evicted)
+        rebuild_blooms(sc);
+    else
+        sc->depth_bloom |= va_bloom_bit(zeta_va);
+    if (out_fresh) *out_fresh = 1;
+    fprintf(stderr, "  [DK] depth surface 0x%08X %ux%u -> %ux%u (Z24S8)\n", zeta_va, lw, lh, pw, ph);
     return sf;
 }

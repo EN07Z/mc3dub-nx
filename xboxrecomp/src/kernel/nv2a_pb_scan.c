@@ -25,8 +25,14 @@
 #include <stddef.h>   /* ptrdiff_t */
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+extern void nv2a_pb_prof_add_scan(uint64_t dt_scan, uint64_t dt_bulk, uint64_t dt_meth,
+                                  uint32_t words, uint32_t bulk_words, uint32_t meth_words,
+                                  uint32_t headers, uint32_t bulk_miss);
 
 #define PB_MAX_METHODS 4096
 
@@ -42,8 +48,14 @@ static uint32_t s_tot_words, s_tot_unknown, s_tot_jumps, s_tot_segments;
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+extern int  nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, int noninc,
+                              uint32_t count, const uint32_t *params);
+extern int  nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
+                             uint32_t *io_ret, int *io_in_call,
+                             uint32_t *out_words, uint32_t *out_jumps);
 extern void nv2a_pb_exec_report(void);
 static int s_exec_enabled = -1;
+static int s_scan_enabled = -1;
 
 /* Slot + 1 of each (subchannel, method) in s_seen. note() runs for every
  * pushbuffer word, so a linear search here was the executor's largest cost
@@ -229,14 +241,29 @@ void nv2a_pb_scan(uint32_t put_phys)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     uint32_t put = put_phys & PB_PHYS_MASK;
-    uint32_t words = 0, jumps = 0, unknown = 0;
+    uint32_t words = 0, jumps = 0, unknown = 0, bulk_words = 0, meth_words = 0;
+    uint32_t headers = 0, bulk_miss = 0;
+#ifdef __SWITCH__
+    uint64_t t_scan0 = armGetSystemTick();
+    uint64_t t_bulk_acc = 0, t_meth_acc = 0;
+#endif
 
-    if (s_exec_enabled < 0)
+    if (s_exec_enabled < 0) {
         s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
-    if (!(s_exec_enabled || getenv("RECOMP_PB_SCAN")))
+        s_scan_enabled = getenv("RECOMP_PB_SCAN") != NULL;
+    }
+    if (!(s_exec_enabled || s_scan_enabled))
         return;
     if (s_get == 0xFFFFFFFFu) {               /* never resynced: start at PUT */
         s_get = put;
+        return;
+    }
+
+    if (s_exec_enabled && !s_scan_enabled &&
+        nv2a_pb_exec_run(mem, &s_get, put, &s_ret, &s_in_call, &words, &jumps)) {
+        s_tot_words += words;
+        s_tot_jumps += jumps;
+        s_tot_segments++;
         return;
     }
 
@@ -308,18 +335,47 @@ void nv2a_pb_scan(uint32_t put_phys)
             uint32_t subch  = (w >> 13) & 7u;
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
+            headers++;
 
-            for (uint32_t i = 0; i < count && s_get < PB_RAM_BYTES; i++) {
-                uint32_t m = noninc ? method : method + i * 4;
-                uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
-                note(subch, m);
-                /* Same walk, two consumers: the survey counts, the executor
-                 * acts. Keeping them on one decode means they can never
-                 * disagree about what the stream said. */
-                if (s_exec_enabled)
-                    nv2a_pb_exec_method(subch, m, param);
-                s_get = (s_get + 4) & PB_PHYS_MASK;
-                words++;
+            if (s_exec_enabled && !s_scan_enabled && subch == 0 && count > 1 &&
+                s_get + count * 4u <= PB_RAM_BYTES) {
+#ifdef __SWITCH__
+                uint64_t tb0 = armGetSystemTick();
+#endif
+                if (nv2a_pb_exec_bulk(subch, method, noninc, count,
+                                      (const uint32_t *)(mem + (0x80000000u | s_get)))) {
+#ifdef __SWITCH__
+                    t_bulk_acc += armGetSystemTick() - tb0;
+#endif
+                    s_get = (s_get + count * 4u) & PB_PHYS_MASK;
+                    words += count;
+                    bulk_words += count;
+                    unknown = 0;
+                    continue;
+                }
+                bulk_miss++;
+            }
+            {
+#ifdef __SWITCH__
+                uint64_t tm0 = armGetSystemTick();
+#endif
+                for (uint32_t i = 0; i < count && s_get < PB_RAM_BYTES; i++) {
+                    uint32_t m = noninc ? method : method + i * 4;
+                    uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
+                    if (s_scan_enabled)
+                        note(subch, m);
+                    /* Same walk, two consumers: the survey counts, the executor
+                     * acts. Keeping them on one decode means they can never
+                     * disagree about what the stream said. */
+                    if (s_exec_enabled)
+                        nv2a_pb_exec_method(subch, m, param);
+                    s_get = (s_get + 4) & PB_PHYS_MASK;
+                    words++;
+                    meth_words++;
+                }
+#ifdef __SWITCH__
+                t_meth_acc += armGetSystemTick() - tm0;
+#endif
             }
             unknown = 0;
             continue;
@@ -331,4 +387,8 @@ void nv2a_pb_scan(uint32_t put_phys)
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;
+#ifdef __SWITCH__
+    nv2a_pb_prof_add_scan(armGetSystemTick() - t_scan0, t_bulk_acc, t_meth_acc,
+                          words, bulk_words, meth_words, headers, bulk_miss);
+#endif
 }

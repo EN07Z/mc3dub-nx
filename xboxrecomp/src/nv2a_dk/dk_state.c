@@ -131,6 +131,7 @@ uint32_t dk_conv_color_mask(uint32_t nv_mask)
 }
 
 void dk_state_from_regs(const uint32_t *r,
+                        int has_depth,
                         DkRasterizerState *rast,
                         DkDepthStencilState *ds,
                         DkColorState *col,
@@ -170,10 +171,10 @@ void dk_state_from_regs(const uint32_t *r,
     rast->frontFace = (front_face == 0x0900u) ? DkFrontFace_CW : DkFrontFace_CCW;
 
     dkDepthStencilStateDefaults(ds);
-    ds->depthTestEnable = depth_en ? 1 : 0;
-    ds->depthWriteEnable = depth_wr ? 1 : 0;
+    ds->depthTestEnable = (has_depth && depth_en) ? 1 : 0;
+    ds->depthWriteEnable = (has_depth && depth_wr) ? 1 : 0;
     ds->depthCompareOp = dk_conv_compare(depth_func ? depth_func : 0x203u);
-    ds->stencilTestEnable = sten_en ? 1 : 0;
+    ds->stencilTestEnable = (has_depth && sten_en) ? 1 : 0;
     ds->stencilFrontCompareOp = dk_conv_compare(sten_func ? sten_func : 0x207u);
     ds->stencilFrontFailOp = dk_conv_stencil_op(sten_op_f ? sten_op_f : 0x1E00u);
     ds->stencilFrontDepthFailOp = dk_conv_stencil_op(sten_op_z ? sten_op_z : 0x1E00u);
@@ -211,10 +212,11 @@ void dk_state_from_regs(const uint32_t *r,
     if (stencil_mask)  *stencil_mask  = (uint8_t)(sten_mask & 0xFF);
     if (stencil_wmask) *stencil_wmask = (uint8_t)(sten_wmask & 0xFF);
     if (blend_const) {
-        blend_const[0] = (float)((blend_col >> 16) & 0xFF) / 255.0f;
-        blend_const[1] = (float)((blend_col >> 8)  & 0xFF) / 255.0f;
-        blend_const[2] = (float)(blend_col         & 0xFF) / 255.0f;
-        blend_const[3] = (float)((blend_col >> 24) & 0xFF) / 255.0f;
+        const float k = 1.0f / 255.0f;
+        blend_const[0] = (float)((blend_col >> 16) & 0xFF) * k;
+        blend_const[1] = (float)((blend_col >> 8)  & 0xFF) * k;
+        blend_const[2] = (float)(blend_col         & 0xFF) * k;
+        blend_const[3] = (float)((blend_col >> 24) & 0xFF) * k;
     }
     (void)reg_f;
 }
