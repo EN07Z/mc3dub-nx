@@ -5,6 +5,9 @@ Notes for replacing the Nintendo Switch OpenGL renderer (`nv2a_gl`, Mesa/Nouveau
 ## Credits & Licences
 
 - **Renut / masterspike52** — the ultimate base and native Deko3D Switch renderer architecture reference (`renut-nx`, `docs/deko3d-native-renderer-kit.md`, `plume_deko3d*`).
+- **MasaGratoR** — SaltyNX, Status-Monitor-Overlay, and ReverseNX-RT shared-memory interface and confirmation of single-shot IPC handshake.
+- **StevensND / nfsmw-nx** — SaltyNX homebrew template (`extras/saltynx-template/`, GPL-3.0) and `docs/console-overlays.md`.
+- **ip-xc / thug2-nx**, **SantiBros / SpiderMan2-2004-NX**, **nx-mod / haloce-nx** — reference Deko3D Switch ports (barriers, `DK_CMD_SLACK`, `dk_fix_tile_size`, `cbAddMem`, pre-alloc logging).
 - **EN07Z / mc3dub-nx** — base Midnight Club 3: DUB Edition & Remix static recompilation port (MIT).
 - **sp00nznet / xboxrecomp** — vendored Xbox static recompilation toolkit & NV2A pushbuffer executor.
 - **antoxa2584x / nfsu2-sw** — Switch platform layer inspiration.
@@ -95,15 +98,14 @@ All release builds go under `C:\Users\Aykhan\Documents\recomps\mc3dub\build\<rel
 - `build\r2-deko3d-hardened\` — hardened Deko3D build with reference-port fixes
 - `build\r3-deko3d-fix\` — fixes black screen on Ryujinx (`NV097` offsets, `u_alpha_ref`, 37.5 MiB/s `img_pool` leak, `DkCopyBuf::rowLength` bytes bug, `fmt=0x1E` movie alpha, CAS sharpen formula, Y-orientation) + real-Switch crash guards (`debug\mcdub3remix-nx-eur.elf` included)
 - `build\r4-deko3d-playable\` — **87-module `mc3dub.dkpk` (189.8 KiB)** + post-intro 3D rendering fixes (surface VA aliasing, `last_surf` screen-size guard, `rt_scale()` + RT barrier, `SET_SURFACE_CLIP` scissor, paletted `0x0B` decode, `stride=0` constant attrs, interleaved-VBO sharing, `vtx_epoch` cache, 96 MiB upload ring -> **`drop=0`**) + `debug\mcdub3remix-nx-eur.elf`
+- `build\r5-deko3d-saltynx\` — **111-module `mc3dub.dkpk` (244.8 KiB)** + **SaltyNX overlay support** (`src/switch_saltynx.{h,c}`, GPL-3.0) + **true `OriginUpperLeft`** + `nwindowSetTransform(0)` + non-compressed swapchain + `RECOMP_DK_FLIP_Y=1` emergency toggle + **36 MiB `cmd_mem`** + `vsc` constant cache + coalescing free-list `DkImgPool` with deferred frees + `DK_MAX_SURFS=64` + `dk_surf_find_{color,depth}_by_va()` + `dk_clear()` R/G/B/A mask fix + `g_mv_lock` thread safety + `debug\mcdub3remix-nx-eur.elf`
 
 ## Known Open Items / Console Checks
 
-- `r4-deko3d-playable` verified visually in Ryujinx (`r4_skip6`, `r4_race1`): logos, intro, title screen, 3D San Diego flythrough, tutorials, and 3D DUB Shop Garage render cleanly with **0 missing shaders** (`80/87` loaded, `158K/16383K` code), **0 dropped draws** (`up=8.3-10.9 MiB/32 MiB`), **0 `[DK-DBG]` errors**, and **0 image-pool OOMs**.
-- Minor cosmetic item: ~10–20 faint 1-pixel white specks in dark shadows persist with `RECOMP_GL_SHARPEN=0` (not CAS sharpen; likely `fs_present_fxaa` or `uam` 1.1.0).
-- Test `r4-deko3d-playable` on real Switch hardware (title takeover mode); if a crash occurs, provide `mcdub3remix_log.txt` for `addr2line` against `build\r4-deko3d-playable\debug\mcdub3remix-nx-eur.elf`.
-- Extended driving/race playthrough needed to capture any remaining race/rain/headlight `ProgRec`s into `mc3dub.dkpk` (append `progcache_missing.bin` and rerun `tools/dk_shaders.py`).
-- Note on `uam` 1.1.0 & `DkCopyBuf`: `DkCopyBuf::rowLength` is in **bytes** (`0` = tightly packed), not texels.
-- Extended playthrough needed to capture all menu/garage/race/rain/headlight `ProgRec`s into `mc3dub.dkpk`.
+- `r5-deko3d-saltynx` verified visually in Ryujinx (`r14_race_full`, `r15_race_111`) from boot through full **San Diego ordered race**: logos, legal screen, title screen (`MIDNIGHT CLUB 3` right-side up!), profile select, main menu, garage (`BUY VEHICLES`, `PURCHASE`, `EXIT GARAGE`, `EXIT THE GARAGE? > YES/NO`), and **racing** (Scion tC, traffic, headlights, wet asphalt reflections, checkpoint pillar, Hank's Hotel neon, HUD gauges/timer/arrow, `sgn=1472`, `cz=46`, `zconv=104`, **`0` missing shaders** `97/111`, **`drop=0`**, **`cmd=4544K/12288K`**, **`pool=48127K/196608K`**).
+- Earlier apparent "1-pixel white specks" were proved to be Windows `PrintWindow` writing `alpha = 0` on exact `#000000` pixels (flattened to opaque 24-bit RGB -> zero specks).
+- Test `r5-deko3d-saltynx` on real Switch hardware (title takeover mode); check `[DK] nwindow initial transform=...` and `[saltynx]` lines in `mcdub3remix_log.txt`, Status Monitor Overlay FPS/RES rows, menu text, and race stability.
+- Note: bottom-center rounded black rectangle under the car during the first ordered race (`r15_race_111/shot_255s.png`) needs verification against a GL reference capture (`GL=1`) or real Xbox footage (empty HUD bar vs `DEST_ALPHA` blend).
+- Extended playthrough (career progression, Tokyo Challenge, rain, garage customization, multiple races) needed to capture any remaining `ProgRec`s into `mc3dub.dkpk`.
 - Console hardware FPS & GPU time via `MC3_PERF` (emulator numbers are never used to compare speed).
-- Verify headlight beams (`color_to_depth` + `signed_blend` two-pass) and motion blur (`zconv`) against GL reference frames in RenderDoc.
-- Rebuild `mc3dub.dkpk` after every real playthrough that appends new entries to `progcache_missing.bin` / `progcache.bin`.
+- Remaining parity items: mipmap chain generation, 6-face cubemap upload, `hd_pack` background upload hook, `RECOMP_GL_UI_SCALE` pass invocation, `RECOMP_GL_THREAD` async queue, `RECOMP_GL_DUMP` / F12 frame dumps, and removing `MC3_VULKAN` from Switch build options once Deko3D parity is signed off.

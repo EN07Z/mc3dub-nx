@@ -102,11 +102,41 @@
   - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r4-deko3d-playable\` (`mcdub3remix-nx-eur.nro`, 87-module `shaders\mc3dub.dkpk`, env files, and `debug\mcdub3remix-nx-eur.elf`).
   - Confirmed `RECOMP_GL_SHARPEN=0` did not remove the ~10–20 faint 1-pixel white specks in dark shadows (`r4_race1/shot_90s.png`), isolating them away from CAS sharpen (likely `fs_present_fxaa` edge search or `uam` 1.1.0).
 
+### Step 8: SaltyNX, Real-Switch Orientation, Gameplay Freezes & Full Race (`r5-deko3d-saltynx`)
+- **SaltyNX overlay compatibility (`src/switch_saltynx.{h,c}`, GPL-3.0)**:
+  - Clean C11 port of `StevensND/nfsmw-nx` `extras/saltynx-template/` (credits MasaGratoR & StevensND).
+  - Connects to `SaltySD` once, maps the 4 KiB shared page, manages the 174-byte `SPF` block and 9-byte `NXRT` block.
+  - Reports `SALTYNX_API = 1` (so Status Monitor Overlay's `API >= 1` enables the `RES` row).
+  - Calls `saltynx_init()` from `switch_boot()`, `saltynx_heartbeat(1280, 720)` after every `dkQueuePresentImage()`, and `saltynx_update()` at 1 Hz in `dk_flip()`.
+  - Guarded with `RECOMP_SALTYNX=0` opt-out (ON by default); retries back off to every 30 s after 5 attempts when SaltyNX is absent (cut Ryujinx `stdout` spam from `125 KB` to `17 KB`).
+- **Orientation & menu-text fixes (`tools/dk_emit.c`, `tools/dk_shaders.py`, `dk_state.c`, `nv2a_dk.c`)**:
+  - `r5_nofxaa` caught the `MIDNIGHT CLUB 3` skyscraper logo rendered upside down (offscreen RT-to-texture). Root cause: `nv2a_clip` stored render targets upside down under `OriginUpperLeft`, which also inverted `SET_SURFACE_CLIP` scissor relative to geometry.
+  - Switched to **true `OriginUpperLeft`** (exact `thug2-nx` / Direct3D top-first row 0 convention): `nv2a_clip` emits `-(sw.y * u_surf.y - w)`, `vs_fullscreen` emits `p * (2, -2) + (-1, 1)`, removed `1 - vUV.y` hacks from `fs_movie_yuv` and `fs_touchpad`, and restored direct NV2A winding (`0x0900 -> DkFrontFace_CW`) in `dk_state.c` (`r7_arcade`).
+  - Explicitly call `nwindowSetDimensions(nwin, 1280, 720)` and **`nwindowSetTransform(nwin, 0)`** before `dkSwapchainCreate()`, and log initial `transform` / `sticky_transform` (since `deko3d 0.5.0` never clears `HAL_TRANSFORM_FLIP_V` under `OriginUpperLeft`).
+  - Removed `DkImageFlags_HwCompression` from `fb_imgs` so `deko3d 0.5.0`'s `Queue::decompressSurface()` (`SetWindowOriginMode::LowerLeft // ??`) never executes on present.
+  - Added emergency `RECOMP_DK_FLIP_Y=1` runtime override in `mcdub3remix_env.txt`.
+- **White-specks mystery solved**:
+  - `r5_nofxaa` showed the stray specks persisted with `FXAA=0, SHARPEN=0`; inspecting raw PNG pixels revealed `(0, 0, 0, 0)` (`alpha = 0`) written by Windows `PrintWindow` on exact `#000000` pixels (composited onto white by image viewers). Flattening screenshots to opaque 24-bit RGB eliminated all specks.
+- **Gameplay freeze / OOM / rendering fixes (`dk_tex.{h,c}`, `dk_surf.{h,c}`, `nv2a_dk.c`)**:
+  - Bumped `DK_CMD_MEM_SZ` `12 MiB` -> **`36 MiB`** (12 MiB/slot); eliminated mid-frame `cbAddMem` `dkMemBlockCreate` overflows (race peaked at `4544K / 12288K`).
+  - Added per-submission **vertex-program constant cache** (`vsc`, 96%+ hit rate in menus, ~65% in heavy racing) skipping redundant 3 KiB `push_ubo` commands.
+  - Upgraded `DkImgPool` to a **coalescing free-list allocator with per-frame deferred frees** drained after `dkFenceWait`, eliminating texture/surface/movie/zconv resize leaks and in-flight clobbers.
+  - Raised `DK_MAX_SURFS` `32` -> `64` with safe oldest-unused eviction and preserved full `vw`/`vh` across transient sub-clip clears (`128x128`).
+  - Added `dk_surf_find_color_by_va()` / `dk_surf_find_depth_by_va()` — critical for shared color+depth VA `0x83157700` (`color_to_depth` headlights & `zconv` motion blur).
+  - Protected `g_mv` reads under `g_mv_lock` in `dk_draw_raw()`, expanded texture full-hash threshold `4 KiB` -> `64 KiB`, clamped scissor to `zs->alloc_pw/ph`, and fixed `color_to_depth_pass` to pass `NULL, 0`.
+  - Fixed **`dk_clear()`** to honor individual `R/G/B/A` color-mask bits (`flags & 0xF0`), which **completely eliminated** the top-left `128x128` black rectangle seen during racing (`flags = 0x80` alpha-only clear on `0x808FC000`!).
+- **Full San Diego race verified in Ryujinx (`r13_sandiego`, `r14_race_full`, `r15_race_111`)**:
+  - Captured **18** (`r13_sandiego`) + **4** (`r14_race_full`) new gameplay shaders and rebuilt `mc3dub.dkpk` (**87 -> 111 DKSH modules, 244.8 KiB, 0 `uam` failures**).
+  - Visually verified boot, logos, legal screen, title screen, profile select, main menu, garage (`BUY VEHICLES`, `PURCHASE`, `EXIT GARAGE`, `EXIT THE GARAGE? > YES/NO`), and **full San Diego ordered race** (Scion tC, traffic, headlights, wet reflections, Hank's Hotel neon, checkpoint pillar, HUD timer/POS/gauges/arrow) with **`sh=97/111`, `miss=0`, `drop=0`, `sgn=1472`, `cz=46`, `zconv=104`, `cmd=4544K/12288K`, `pool=48127K/196608K`**, zero crashes, zero freezes, zero specks, zero top-left black box.
+- **ELF audit & release staged (`build\r5-deko3d-saltynx\`)**:
+  - Zero Mesa/EGL/GL/`drm_nouveau` libraries in `build.ninja` `LINK_LIBRARIES` (only `switch_egl_stubs.c` stubs satisfy unused SDL2 refs).
+  - Verified `dkDeviceCreate`, `dkQueueCreate`, `dkSwapchainCreate`, `dkShaderInitialize`, `dkQueuePresentImage`, `nwindowSetTransform`, `nv2a_dk_install`, `saltynx_init`, `saltynx_heartbeat`, `saltynx_update` linked.
+  - Staged `mcdub3remix-nx-eur.nro`, 111-module `shaders\mc3dub.dkpk`, `mcdub3remix_env.txt`, `mcdub3remix_env.example.txt`, `README_TEST.txt`, and `debug\mcdub3remix-nx-eur.elf`.
+
 ### Next Steps
-- Test `build\r4-deko3d-playable\` on real Switch hardware (title takeover, Hold R on a game); if new areas (open-world driving, rain, races, headlights) log missing shaders to `progcache_missing.bin`, recompile `mc3dub.dkpk` and update the pack.
-- If real hardware crashes, resolve `[CRASH] exception ... elf +0x...` from `mcdub3remix_log.txt` against `build\r4-deko3d-playable\debug\mcdub3remix-nx-eur.elf`.
-- Isolate the remaining faint 1-pixel white specks in dark shadows (`RECOMP_GL_FXAA=0` test / RenderDoc pixel check).
-- Build GL comparison NRO (`GL=1`) and diff menus/flythrough/garage/races/headlights side-by-side via RenderDoc (`tools/rdc_run.ps1`).
-- Complete remaining `nv2a_dk` parity items: mipmap chain generation, `hd_pack` background upload hook, `RECOMP_GL_UI_SCALE` pass invocation, `RECOMP_GL_THREAD` async queue, `RECOMP_GL_DUMP` / F12 frame dumps, cube-map 6-face uploads, and remove `MC3_VULKAN` from Switch build options once Deko3D parity is signed off.
+- Test `build\r5-deko3d-saltynx\` on real Switch hardware (title takeover, Hold R on a game); inspect `[DK] nwindow initial transform=...` and `[saltynx]` in `mcdub3remix_log.txt`, check Status Monitor Overlay FPS/RES, verify menu text and gameplay stability.
+- Compare bottom-center rounded black rectangle during racing (`r15_race_111/shot_255s.png`) against a GL comparison capture (`GL=1`) or real Xbox footage.
+- Extended playthrough (career progression, Tokyo Challenge, rain, customization, additional races) to capture any remaining `ProgRec`s into `mc3dub.dkpk`.
+- Complete remaining `nv2a_dk` parity items: mipmap chain generation, 6-face cubemap upload, `hd_pack` background upload hook, `RECOMP_GL_UI_SCALE` pass invocation, `RECOMP_GL_THREAD` async queue, `RECOMP_GL_DUMP` / F12 frame dumps, and remove `MC3_VULKAN` from Switch build options once Deko3D parity is signed off.
 - Package final NRO + `shaders/mc3dub.dkpk` + `renut.toml`-style settings file + test notes (+ web installer) and measure real console FPS with `MC3_PERF`.
 

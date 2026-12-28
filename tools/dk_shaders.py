@@ -58,7 +58,8 @@ layout(location = 0) out vec2 vUV;
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
     vUV = p;
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    /* True OriginUpperLeft (matches thug2-nx kBlitHlsl): p=(0,0) -> NDC (-1,+1) (row 0 = top). */
+    gl_Position = vec4(p * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
 }
 """,
     ),
@@ -122,7 +123,7 @@ vec4 cr(float t) {
                 -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 void main() {
-    vec2 uv = vec2(vUV.x, 1.0 - vUV.y);
+    vec2 uv = vUV;
     vec2 p = uv * u_sz.zw - 0.5, f = fract(p);
     ivec2 b = ivec2(floor(p)) - 1, mx = ivec2(u_sz.zw) - 1;
     vec4 wx = cr(f.x), wy = cr(f.y);
@@ -310,7 +311,7 @@ layout(location = 0) in vec2 vUV;
 layout(binding = 0) uniform sampler2D u_tex;
 layout(location = 0) out vec4 oColor;
 void main() {
-    oColor = texture(u_tex, vec2(vUV.x, 1.0 - vUV.y));
+    oColor = texture(u_tex, vUV);
 }
 """,
     ),
@@ -361,10 +362,10 @@ void main() {
         float w = abs(clip.w) < 1e-6 ? 1e-6 : clip.w;
         vec3 sw = clip.xyz + u_vpoff.xyz * w;
         sw.xy *= u_aa.xy;
-        gl_Position = vec4(sw.x * u_surf.x - w, sw.y * u_surf.y - w, clamp(sw.z * u_surf.z, 0.0, w), w);
+        gl_Position = vec4(sw.x * u_surf.x - w, -(sw.y * u_surf.y - w), clamp(sw.z * u_surf.z, 0.0, w), w);
     } else {
         float w = (v0.w > 0.0) ? 1.0 / v0.w : 1.0;
-        gl_Position = vec4(v0.x * w * u_surf.x - w, v0.y * w * u_surf.y - w, clamp(v0.z * w * u_surf.z, 0.0, w), w);
+        gl_Position = vec4(v0.x * w * u_surf.x - w, -(v0.y * w * u_surf.y - w), clamp(v0.z * w * u_surf.z, 0.0, w), w);
     }
     vD0 = clamp(v3, 0.0, 1.0);
     vD1 = vec4(0.0, 0.0, 0.0, 1.0);

@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "switch_saltynx.h"
 
 #ifndef MC3_APP
 #  define MC3_APP "mcdub3"
@@ -340,6 +341,14 @@ void switch_boot(void)
            appletGetAppletType() == AppletType_Application
                ? "title takeover" : "applet mode: expect too little memory");
     env_file_apply();
+    /* SaltyNX overlay (Status Monitor Overlay / ReverseNX-RT); RECOMP_SALTYNX=0 turns off. */
+    {
+        const char *e = getenv("RECOMP_SALTYNX");
+        if (e && e[0] == '0')
+            saltynx_set_enabled(0);
+        else
+            saltynx_init();
+    }
     /* Keep the console awake through long loads and movies. */
     appletSetMediaPlaybackState(true);
     /* Video capture (the Capture button's 30 s clips): with VideoCapture

@@ -105,7 +105,7 @@ static int emit_vs_dk(uint32_t xform, const uint32_t (*prog)[4],
         "vec4 nv2a_clip(vec3 sw, float w) {\n"
         "    float z = sw.z * u_surf.z;\n"
         "    sw.xy = nv2a_snap(sw.xy, w);\n"
-        "    return vec4(sw.x * u_surf.x - w, sw.y * u_surf.y - w,\n"
+        "    return vec4(sw.x * u_surf.x - w, -(sw.y * u_surf.y - w),\n"
         "                w > 0.0 ? clamp(z, 0.0, w) : z, w);\n"
         "}\n";
 

@@ -104,7 +104,7 @@ set(MC3_SOURCES
     src/bink_native.c
 )
 if(NINTENDO_SWITCH)
-    list(APPEND MC3_SOURCES src/switch_nx.c)
+    list(APPEND MC3_SOURCES src/switch_nx.c src/switch_saltynx.c)
 endif()
 if(WIN32)
     list(APPEND MC3_SOURCES src/windows_host.c)   # settings, disc, log when double-clicked

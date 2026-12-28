@@ -40,6 +40,10 @@
 #include "nv2a_backend.h"
 #include "nv2a_present.h"
 
+extern void saltynx_heartbeat(uint32_t width, uint32_t height);
+extern void saltynx_update(double fps_last_second, double fps_average,
+                           uint32_t width, uint32_t height, uint64_t frames);
+
 #ifndef XBOXRECOMP_APP_NAME
 #  define XBOXRECOMP_APP_NAME "mcdub3remix-nx"
 #endif
@@ -48,7 +52,7 @@
 #define DK_FRAMES        3u
 #define DK_CODE_MEM_SZ   (16u << 20)   /* 16 MiB shader code block */
 #define DK_DESC_MEM_SZ   (256u << 10)  /* 256 KiB image+sampler descriptor sets */
-#define DK_CMD_MEM_SZ    (12u << 20)   /* 12 MiB command memory (4 MiB / frame) */
+#define DK_CMD_MEM_SZ    (36u << 20)   /* 36 MiB command memory (12 MiB / frame) */
 #define DK_UPLOAD_MEM_SZ (96u << 20)   /* 96 MiB streaming/staging ring (32 MiB / slot) */
 #define DK_IMG_POOL_SZ   (192u << 20)  /* 192 MiB GPU image pool (safe for hardware) */
 #define DK_FB_W          1280u
@@ -112,6 +116,7 @@ static struct {
     DkImageView    zconv_view;
     uint32_t       zconv_desc;
     uint32_t       zconv_w, zconv_h;
+    uint32_t       zconv_off, zconv_bytes;
     int            zconv_abgr;
 
     DkImage        steady_img[2];
@@ -134,6 +139,12 @@ static struct {
     int            sgn_on;
     int            movie_hd;
     float          movie_scale;
+    int            flip_y;
+
+    /* Per-submission vertex-program constant cache (avoids 3 KiB push per draw). */
+    int            vsc_valid;
+    uint32_t       vsc_last_count;
+    float          vsc_last[192u * 4u];
 
     /* Fill control */
     volatile int   fill_hold;
@@ -163,6 +174,9 @@ static struct {
     uint32_t          stat_zconv;
     uint32_t          stat_up_peak;
     uint32_t          stat_up_drops;
+    uint32_t          stat_cmd_peak;
+    uint32_t          stat_vsc_hits;
+    uint32_t          stat_vsc_miss;
 } g_dk;
 
 /* Movie YUV frame staging (written by Bink decode thread, read by render thread). */
@@ -180,6 +194,7 @@ static struct {
     DkImage     img_y, img_u, img_v, out_img;
     DkImageView view_y, view_u, view_v, out_view;
     uint32_t    desc_y, desc_u, desc_v, out_desc;
+    uint32_t    off_y, sz_y, off_u, sz_u, off_v, sz_v, off_out, sz_out;
     uint32_t    alloc_w, alloc_h;
 } g_mv;
 
@@ -295,12 +310,14 @@ static void cmdbuf_begin_frame(void)
     if (g_dk.cmd_open)
         return;
     dkFenceWait(&g_dk.frame_fences[g_dk.slot], -1);
+    dk_img_pool_drain_slot(&g_dk.img_pool, g_dk.slot);
     dkCmdBufClear(g_dk.cb);
     dkCmdBufAddMemory(g_dk.cb, g_dk.cmd_mem, g_dk.slot * slot_sz, first_sz - DK_CMD_SLACK);
     g_dk.cmd_used[g_dk.slot] = first_sz;
     g_dk.cmd_overflow_used[g_dk.slot] = 0;
     dk_upload_begin_slot(&g_dk.upload, g_dk.slot);
     g_dk.vcache_used = 0;
+    g_dk.vsc_valid = 0;
     dk_tex_bind_sets(g_dk.tex, g_dk.cb);
     dk_tex_ensure_uploaded(g_dk.tex, g_dk.cb, &g_dk.upload);
     g_dk.pending_render = 0;
@@ -362,6 +379,7 @@ static int dk_init(void)
     e = getenv("RECOMP_GL_SIGNED_BLEND"); g_dk.sgn_on = !(e && e[0] == '0');
     e = getenv("MC3_MOVIE_HD");        g_dk.movie_hd = !(e && e[0] == '0');
     e = getenv("RECOMP_GL_MOVIE_SCALE"); g_dk.movie_scale = e ? (float)atof(e) : 2.0f;
+    e = getenv("RECOMP_DK_FLIP_Y");    g_dk.flip_y = (e && e[0] == '1');
 
     /* 1. Device: OriginUpperLeft + DepthZeroToOne. */
     dkDeviceMakerDefaults(&dm);
@@ -453,11 +471,26 @@ static int dk_init(void)
         return 0;
     }
 
-    /* 7. Swapchain on NWindow (triple-buffered RGBA8_Unorm). */
+    /* 7. Swapchain on NWindow (triple-buffered RGBA8_Unorm).
+     * Avoid HwCompression on fb_imgs so deko3d 0.5.0's Queue::decompressSurface
+     * (which writes SetWindowOriginMode::LowerLeft) never runs on present, and
+     * explicitly clear any stale HAL_TRANSFORM_FLIP_V left on NWindow because
+     * deko3d 0.5.0 dk_swapchain.cpp only sets transform for OriginLowerLeft. */
+    {
+        NWindow *nwin = nwindowGetDefault();
+        fprintf(stderr, "  [DK] nwindow initial transform=%u sticky=%u flip_y=%d\n",
+                nwin ? nwin->transform : 0u,
+                nwin ? nwin->sticky_transform : 0u,
+                g_dk.flip_y);
+        if (nwin) {
+            nwindowSetDimensions(nwin, DK_FB_W, DK_FB_H);
+            nwindowSetTransform(nwin, 0);
+        }
+    }
     dkImageLayoutMakerDefaults(&lm, g_dk.dev);
     lm.type = DkImageType_2D;
     lm.format = DkImageFormat_RGBA8_Unorm;
-    lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression;
+    lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     lm.dimensions[0] = DK_FB_W;
     lm.dimensions[1] = DK_FB_H;
     lm.mipLevels = 1;
@@ -568,7 +601,6 @@ static void color_to_depth_pass(const DkSurf *cs, DkSurf *zs)
     const DkShader *vs = dk_shader_fixed(g_dk.sh, DK_SH_VS_FULLSCREEN, DK_STAGE_VERTEX);
     const DkShader *fs = dk_shader_fixed(g_dk.sh, DK_SH_FS_COLOR_TO_DEPTH, DK_STAGE_FRAGMENT);
     const DkShader *shaders[2];
-    const DkImageView *no_col = NULL;
     DkViewport vp = { 0.0f, 0.0f, (float)zs->pw, (float)zs->ph, 0.0f, 1.0f };
     DkScissor sc = { 0, 0, zs->pw, zs->ph };
     DkRasterizerState rs;
@@ -582,7 +614,7 @@ static void color_to_depth_pass(const DkSurf *cs, DkSurf *zs)
     shaders[1] = fs;
 
     emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
-    dkCmdBufBindRenderTargets(g_dk.cb, &no_col, 0, &zs->depth_view);
+    dkCmdBufBindRenderTargets(g_dk.cb, NULL, 0, &zs->depth_view);
     dkRasterizerStateDefaults(&rs);
     rs.cullMode = DkFace_None;
     dkDepthStencilStateDefaults(&ds);
@@ -624,10 +656,16 @@ static uint32_t zconv_pass(const DkSurf *zs, int abgr)
         lm.dimensions[0] = zs->pw;
         lm.dimensions[1] = zs->ph;
         dkImageLayoutInitialize(&layout, &lm);
-        off = dk_img_pool_alloc(&g_dk.img_pool,
-            (uint32_t)dkImageLayoutGetSize(&layout), dkImageLayoutGetAlignment(&layout));
-        if (off == UINT32_MAX)
+        uint32_t zsz = (uint32_t)dkImageLayoutGetSize(&layout);
+        if (g_dk.zconv_bytes > 0)
+            dk_img_pool_defer_free(&g_dk.img_pool, g_dk.zconv_off, g_dk.zconv_bytes);
+        off = dk_img_pool_alloc(&g_dk.img_pool, zsz, dkImageLayoutGetAlignment(&layout));
+        if (off == UINT32_MAX) {
+            g_dk.zconv_bytes = 0;
             return dk_tex_white_desc(g_dk.tex);
+        }
+        g_dk.zconv_off = off;
+        g_dk.zconv_bytes = zsz;
         dkImageInitialize(&g_dk.zconv_img, &layout, g_dk.img_pool.mem, off);
         dkImageViewDefaults(&g_dk.zconv_view, &g_dk.zconv_img);
         if (!g_dk.zconv_desc)
@@ -690,15 +728,31 @@ static void movie_gpu_update(uint32_t tex_fmt)
         lm.dimensions[0] = ow; lm.dimensions[1] = oh;
         dkImageLayoutInitialize(&lo, &lm);
 
-        uint32_t oy = dk_img_pool_alloc(&g_dk.img_pool, (uint32_t)dkImageLayoutGetSize(&ly), dkImageLayoutGetAlignment(&ly));
-        uint32_t ou = dk_img_pool_alloc(&g_dk.img_pool, (uint32_t)dkImageLayoutGetSize(&lc), dkImageLayoutGetAlignment(&lc));
-        uint32_t ov = dk_img_pool_alloc(&g_dk.img_pool, (uint32_t)dkImageLayoutGetSize(&lc), dkImageLayoutGetAlignment(&lc));
-        uint32_t oo = dk_img_pool_alloc(&g_dk.img_pool, (uint32_t)dkImageLayoutGetSize(&lo), dkImageLayoutGetAlignment(&lo));
+        uint32_t sy = (uint32_t)dkImageLayoutGetSize(&ly);
+        uint32_t sc = (uint32_t)dkImageLayoutGetSize(&lc);
+        uint32_t so = (uint32_t)dkImageLayoutGetSize(&lo);
+        if (g_mv.sz_y)   dk_img_pool_defer_free(&g_dk.img_pool, g_mv.off_y, g_mv.sz_y);
+        if (g_mv.sz_u)   dk_img_pool_defer_free(&g_dk.img_pool, g_mv.off_u, g_mv.sz_u);
+        if (g_mv.sz_v)   dk_img_pool_defer_free(&g_dk.img_pool, g_mv.off_v, g_mv.sz_v);
+        if (g_mv.sz_out) dk_img_pool_defer_free(&g_dk.img_pool, g_mv.off_out, g_mv.sz_out);
+        g_mv.sz_y = g_mv.sz_u = g_mv.sz_v = g_mv.sz_out = 0;
+        uint32_t oy = dk_img_pool_alloc(&g_dk.img_pool, sy, dkImageLayoutGetAlignment(&ly));
+        uint32_t ou = dk_img_pool_alloc(&g_dk.img_pool, sc, dkImageLayoutGetAlignment(&lc));
+        uint32_t ov = dk_img_pool_alloc(&g_dk.img_pool, sc, dkImageLayoutGetAlignment(&lc));
+        uint32_t oo = dk_img_pool_alloc(&g_dk.img_pool, so, dkImageLayoutGetAlignment(&lo));
         if (oy == UINT32_MAX || ou == UINT32_MAX || ov == UINT32_MAX || oo == UINT32_MAX) {
             fprintf(stderr, "  [DK-MV] out of image pool for movie %ux%u -> %ux%u\n", mw, mh, ow, oh);
+            if (oy != UINT32_MAX) dk_img_pool_defer_free(&g_dk.img_pool, oy, sy);
+            if (ou != UINT32_MAX) dk_img_pool_defer_free(&g_dk.img_pool, ou, sc);
+            if (ov != UINT32_MAX) dk_img_pool_defer_free(&g_dk.img_pool, ov, sc);
+            if (oo != UINT32_MAX) dk_img_pool_defer_free(&g_dk.img_pool, oo, so);
             pthread_mutex_unlock(&g_mv_lock);
             return;
         }
+        g_mv.off_y = oy; g_mv.sz_y = sy;
+        g_mv.off_u = ou; g_mv.sz_u = sc;
+        g_mv.off_v = ov; g_mv.sz_v = sc;
+        g_mv.off_out = oo; g_mv.sz_out = so;
         dkImageInitialize(&g_mv.img_y, &ly, g_dk.img_pool.mem, oy);
         dkImageInitialize(&g_mv.img_u, &lc, g_dk.img_pool.mem, ou);
         dkImageInitialize(&g_mv.img_v, &lc, g_dk.img_pool.mem, ov);
@@ -785,14 +839,18 @@ static void dk_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
 
     if (flags & 0xF0u) {
+        uint32_t cmask = 0;
         float cr = (float)((argb >> 16) & 0xFF) / 255.0f;
         float cg = (float)((argb >> 8)  & 0xFF) / 255.0f;
         float cb = (float)(argb         & 0xFF) / 255.0f;
         float ca = (float)((argb >> 24) & 0xFF) / 255.0f;
-        dkCmdBufClearColorFloat(g_dk.cb, 0, DkColorMask_RGBA, cr, cg, cb, ca);
-        if (g_dk.upload.off > g_dk.stat_up_peak)
-        g_dk.stat_up_peak = g_dk.upload.off;
-    cs->drawn_seq = ++g_dk.surf.seq;
+        if (flags & 0x10u) cmask |= DkColorMask_R;
+        if (flags & 0x20u) cmask |= DkColorMask_G;
+        if (flags & 0x40u) cmask |= DkColorMask_B;
+        if (flags & 0x80u) cmask |= DkColorMask_A;
+        if (cmask)
+            dkCmdBufClearColorFloat(g_dk.cb, 0, cmask, cr, cg, cb, ca);
+        cs->drawn_seq = ++g_dk.surf.seq;
     }
     if ((flags & 0x3u) && zv) {
         float z = (float)(zstencil >> 8) / 16777215.0f;
@@ -800,6 +858,8 @@ static void dk_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         dkCmdBufClearDepthStencil(g_dk.cb, (flags & 0x1u) != 0, z,
                                   (flags & 0x2u) ? 0xFF : 0x00, st);
     }
+    if (g_dk.upload.off > g_dk.stat_up_peak)
+        g_dk.stat_up_peak = g_dk.upload.off;
     g_dk.pending_render = 1;
     if (cs->w >= 640u && cs->h >= 400u)
         g_dk.last_surf = cs;
@@ -979,8 +1039,8 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         if (zs) {
             /* Headlights: if a colour surface at this VA was drawn since last load, decode into Z. */
             if (g_dk.color_z_on) {
-                col_as_z = dk_surf_find_by_va(&g_dk.surf, b->zeta_va);
-                if (col_as_z && !col_as_z->is_depth && col_as_z->drawn_seq > zs->cload_seq) {
+                col_as_z = dk_surf_find_color_by_va(&g_dk.surf, b->zeta_va);
+                if (col_as_z && col_as_z->drawn_seq > zs->cload_seq) {
                     color_to_depth_pass(col_as_z, zs);
                     zs->cload_seq = col_as_z->drawn_seq;
                 }
@@ -1000,8 +1060,9 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
             continue;
         }
         {
-            DkSurf *rt = dk_surf_find_by_va(&g_dk.surf, tva);
-            if (rt && !rt->is_depth) {
+            DkSurf *rt_c = dk_surf_find_color_by_va(&g_dk.surf, tva);
+            DkSurf *rt_d = g_dk.ztex_on ? dk_surf_find_depth_by_va(&g_dk.surf, tva) : NULL;
+            if (rt_c) {
                 uint32_t tw = 0, th = 0;
                 int is_lin = 0;
                 if (dk_tex_stage_info(b->regs, (int)i, &tw, &th, &is_lin)) {
@@ -1009,38 +1070,53 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
                         tscale[i][0] = 1.0f / (float)tw;
                         tscale[i][1] = 1.0f / (float)th;
                     }
-                    dk_rt_scale(tw, th, rt->w, rt->h, rt->aa_sx, rt->aa_sy, tscale[i]);
+                    dk_rt_scale(tw, th, rt_c->w, rt_c->h, rt_c->aa_sx, rt_c->aa_sy, tscale[i]);
                 }
                 if (g_dk.pending_render)
                     emit_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
-                tex_h[i] = dkMakeTextureHandle(rt->desc_id, dk_tex_default_sampler(g_dk.tex));
+                tex_h[i] = dkMakeTextureHandle(rt_c->desc_id, dk_tex_default_sampler(g_dk.tex));
                 continue;
             }
-            if (g_dk.ztex_on && rt && rt->is_depth) {
+            if (rt_d) {
                 uint32_t tw = 0, th = 0, zdesc;
+                uint32_t tfmt = (b->regs[tbase + 1] >> 8) & 0xFFu;
                 int is_lin = 0;
                 if (dk_tex_stage_info(b->regs, (int)i, &tw, &th, &is_lin)) {
                     if (is_lin) {
                         tscale[i][0] = 1.0f / (float)tw;
                         tscale[i][1] = 1.0f / (float)th;
                     }
-                    dk_rt_scale(tw, th, rt->w, rt->h, rt->aa_sx, rt->aa_sy, tscale[i]);
+                    dk_rt_scale(tw, th, rt_d->w, rt_d->h, rt_d->aa_sx, rt_d->aa_sy, tscale[i]);
                 }
-                zdesc = zconv_pass(rt, 0);
+                zdesc = zconv_pass(rt_d, tfmt == 0x3Fu);
                 tex_h[i] = dkMakeTextureHandle(zdesc, dk_tex_default_sampler(g_dk.tex));
                 continue;
             }
         }
         if (g_dk.movie_hd) {
             uint32_t tfmt = (b->regs[tbase + 1] >> 8) & 0xFFu;
-            if ((tfmt == 0x12u || tfmt == 0x1Eu) && g_mv.active && g_mv.va == tva) {
-                g_mv.tex_fmt = tfmt;
-                movie_gpu_update(tfmt);
-                if (g_mv.out_desc) {
-                    tex_h[i] = dkMakeTextureHandle(g_mv.out_desc, dk_tex_default_sampler(g_dk.tex));
-                    tscale[i][0] = 1.0f / (float)g_mv.w;
-                    tscale[i][1] = 1.0f / (float)g_mv.h;
-                    continue;
+            if (tfmt == 0x12u || tfmt == 0x1Eu) {
+                int mv_match = 0;
+                pthread_mutex_lock(&g_mv_lock);
+                if (g_mv.active && g_mv.va == tva) {
+                    g_mv.tex_fmt = tfmt;
+                    mv_match = 1;
+                }
+                pthread_mutex_unlock(&g_mv_lock);
+                if (mv_match) {
+                    uint32_t odesc = 0, mw = 0, mh = 0;
+                    movie_gpu_update(tfmt);
+                    pthread_mutex_lock(&g_mv_lock);
+                    odesc = g_mv.out_desc;
+                    mw = g_mv.w;
+                    mh = g_mv.h;
+                    pthread_mutex_unlock(&g_mv_lock);
+                    if (odesc && mw && mh) {
+                        tex_h[i] = dkMakeTextureHandle(odesc, dk_tex_default_sampler(g_dk.tex));
+                        tscale[i][0] = 1.0f / (float)mw;
+                        tscale[i][1] = 1.0f / (float)mh;
+                        continue;
+                    }
                 }
             }
         }
@@ -1229,6 +1305,12 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     vp.x = 0.0f; vp.y = 0.0f; vp.width = (float)cs->pw; vp.height = (float)cs->ph;
     vp.near = 0.0f; vp.far = 1.0f;
     dk_surface_scissor(b->regs, cs, &sc);
+    if (zs && zv) {
+        if (sc.x >= zs->alloc_pw) sc.x = 0;
+        if (sc.y >= zs->alloc_ph) sc.y = 0;
+        if (sc.x + sc.width > zs->alloc_pw) sc.width = zs->alloc_pw - sc.x;
+        if (sc.y + sc.height > zs->alloc_ph) sc.height = zs->alloc_ph - sc.y;
+    }
     dkCmdBufSetViewports(g_dk.cb, 0, &vp, 1);
     dkCmdBufSetScissors(g_dk.cb, 0, &sc, 1);
 
@@ -1252,11 +1334,21 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
     if (b->xform == 2) {
         if (b->vp_consts && b->vp_const_count > 0) {
             uint32_t nc = b->vp_const_count > 192u ? 192u : b->vp_const_count;
-            /* uboSize MUST be sizeof(DkVsConsts) (3072, 256-byte aligned). */
-            DkVsConsts vsc;
-            memset(&vsc, 0, sizeof(vsc));
-            memcpy(vsc.c, b->vp_consts, (size_t)nc * 16u);
-            push_ubo(g_dk.cb, g_dk.ubo_vsc_gpu, sizeof(vsc), &vsc);
+            size_t cbytes = (size_t)nc * 16u;
+            if (g_dk.vsc_valid && g_dk.vsc_last_count == nc &&
+                memcmp(g_dk.vsc_last, b->vp_consts, cbytes) == 0) {
+                g_dk.stat_vsc_hits++;
+            } else {
+                /* uboSize MUST be sizeof(DkVsConsts) (3072, 256-byte aligned). */
+                DkVsConsts vsc;
+                memset(&vsc, 0, sizeof(vsc));
+                memcpy(vsc.c, b->vp_consts, cbytes);
+                push_ubo(g_dk.cb, g_dk.ubo_vsc_gpu, sizeof(vsc), &vsc);
+                memcpy(g_dk.vsc_last, b->vp_consts, cbytes);
+                g_dk.vsc_last_count = nc;
+                g_dk.vsc_valid = 1;
+                g_dk.stat_vsc_miss++;
+            }
         }
         dkCmdBufBindUniformBuffer(g_dk.cb, DkStage_Vertex, DK_UBO_VS_CONSTS,
                                   g_dk.ubo_vsc_gpu, sizeof(DkVsConsts));
@@ -1398,8 +1490,8 @@ static void dk_flip(void)
         DkResHandle hs[2];
         int do_fill = g_dk.fill_on && g_dk.fill_hold <= 0 && s->vw > 640u && s->vh >= 400u;
         float u0 = 0.0f, u1 = 1.0f, v0 = 0.0f, v1 = 1.0f;
-        /* OriginUpperLeft already matches CopyBufferToImage row-0-top and NWindow (bit3=0). */
-        uint32_t flags = (do_fill ? 1u : 0u) | (g_dk.steady_on ? 2u : 0u) | (g_dk.fxaa_on ? 4u : 0u);
+        /* OriginUpperLeft matches NWindow (transform=0) with bit3=0; RECOMP_DK_FLIP_Y=1 flips. */
+        uint32_t flags = (do_fill ? 1u : 0u) | (g_dk.steady_on ? 2u : 0u) | (g_dk.fxaa_on ? 4u : 0u) | (g_dk.flip_y ? 8u : 0u);
 
         nv2a_present_rect((float)s->vw, (float)s->vh, (int)DK_FB_W, (int)DK_FB_H, rect);
         if (rect[0] < 0) rect[0] = 0;
@@ -1462,13 +1554,42 @@ static void dk_flip(void)
         draw_fullscreen_pass(ph_fs, DK_FB_W, DK_FB_H, &u, NULL, 0);
     }
 
+    if (g_dk.cmd_used[g_dk.slot] > g_dk.stat_cmd_peak)
+        g_dk.stat_cmd_peak = g_dk.cmd_used[g_dk.slot];
     cmdbuf_submit_flush(1);
     if (dk_check_queue("present"))
         dkQueuePresentImage(g_dk.queue, g_dk.swapchain, img_slot);
 
+    saltynx_heartbeat(DK_FB_W, DK_FB_H);
     g_dk.slot = (g_dk.slot + 1u) % DK_FRAMES;
     g_dk.frame_id++;
     __atomic_add_fetch(&g_dk.stat_frames, 1, __ATOMIC_RELAXED);
+
+    /* Lightweight 1 Hz SaltyNX update (works even when MC3_PERF is off). */
+    {
+        static uint64_t snx_last_tick;
+        static uint32_t snx_last_frame;
+        static double   snx_hist[10];
+        static int      snx_hist_pos, snx_hist_n;
+        uint64_t now = armGetSystemTick();
+        uint64_t freq = armGetSystemTickFreq();
+        if (snx_last_tick == 0) {
+            snx_last_tick = now;
+            snx_last_frame = g_dk.frame_id;
+        } else if (freq && (now - snx_last_tick) >= freq) {
+            double dt = (double)(now - snx_last_tick) / (double)freq;
+            double fps = (double)(g_dk.frame_id - snx_last_frame) / dt;
+            double sum = 0.0;
+            int k;
+            snx_hist[snx_hist_pos] = fps;
+            snx_hist_pos = (snx_hist_pos + 1) % 10;
+            if (snx_hist_n < 10) snx_hist_n++;
+            for (k = 0; k < snx_hist_n; k++) sum += snx_hist[k];
+            saltynx_update(fps, sum / (double)snx_hist_n, DK_FB_W, DK_FB_H, (uint64_t)g_dk.frame_id);
+            snx_last_tick = now;
+            snx_last_frame = g_dk.frame_id;
+        }
+    }
 }
 
 static void dk_prepare(void)
@@ -1517,11 +1638,14 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
         return;
     dk_shader_stats(g_dk.sh, &loaded, &total, &miss, &cused, &ccap);
     snprintf(out, n,
-             "DK %.1f/s draws=%u clears=%u blits=%u sgn=%u cz=%u zconv=%u up=%uK/%uK drop=%u sh=%u/%u miss=%u code=%uK/%uK",
+             "DK %.1f/s draws=%u clears=%u blits=%u sgn=%u cz=%u zconv=%u up=%uK/%uK drop=%u cmd=%uK/%uK vsc=%u/%u pool=%uK/%uK(f%uK) sh=%u/%u miss=%u code=%uK/%uK",
              secs > 0.0 ? (double)dframes / secs : 0.0,
              g_dk.stat_draws, g_dk.stat_clears, g_dk.stat_blits,
              g_dk.stat_sgn_draws, g_dk.stat_cz_loads, g_dk.stat_zconv,
              g_dk.stat_up_peak >> 10, g_dk.upload.slot_size >> 10, g_dk.stat_up_drops,
+             g_dk.stat_cmd_peak >> 10, (DK_CMD_MEM_SZ / DK_FRAMES) >> 10,
+             g_dk.stat_vsc_hits, g_dk.stat_vsc_miss,
+             g_dk.img_pool.off >> 10, g_dk.img_pool.size >> 10, g_dk.img_pool.free_bytes >> 10,
              loaded, total, miss, cused >> 10, ccap >> 10);
     g_dk.stat_draws = 0;
     g_dk.stat_clears = 0;
@@ -1531,6 +1655,9 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     g_dk.stat_zconv = 0;
     g_dk.stat_up_peak = 0;
     g_dk.stat_up_drops = 0;
+    g_dk.stat_cmd_peak = 0;
+    g_dk.stat_vsc_hits = 0;
+    g_dk.stat_vsc_miss = 0;
 }
 
 void nv2a_dk_prewarm_start(void)

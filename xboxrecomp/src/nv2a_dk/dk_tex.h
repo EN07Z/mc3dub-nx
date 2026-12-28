@@ -12,17 +12,36 @@
 
 typedef struct DkTexCache DkTexCache;
 
-/* Simple linear allocator over a large DkImage MemBlock. */
+/* Coalescing free-list allocator over a large DkImage MemBlock, with per-frame
+ * deferred frees so in-flight GPU frames never read recycled memory. */
+#define DK_IMG_MAX_FREE  2048u
+#define DK_IMG_DEFER_MAX 1024u
+#define DK_IMG_DEFER_SLOTS 3u
+
 typedef struct {
-    DkDevice   dev;
-    DkMemBlock mem;
-    uint32_t   size;
-    uint32_t   off;
+    uint32_t off;
+    uint32_t size;
+} DkImgFreeBlk;
+
+typedef struct {
+    DkDevice     dev;
+    DkMemBlock   mem;
+    uint32_t     size;
+    uint32_t     off;
+    uint32_t     cur_slot;
+    uint32_t     free_bytes;
+    uint32_t     free_count;
+    DkImgFreeBlk free_list[DK_IMG_MAX_FREE];
+    uint32_t     defer_count[DK_IMG_DEFER_SLOTS];
+    DkImgFreeBlk defer_list[DK_IMG_DEFER_SLOTS][DK_IMG_DEFER_MAX];
 } DkImgPool;
 
 int      dk_img_pool_init(DkImgPool *p, DkDevice dev, uint32_t size);
 void     dk_img_pool_destroy(DkImgPool *p);
 uint32_t dk_img_pool_alloc(DkImgPool *p, uint32_t sz, uint32_t align);
+void     dk_img_pool_free(DkImgPool *p, uint32_t off, uint32_t sz);
+void     dk_img_pool_defer_free(DkImgPool *p, uint32_t off, uint32_t sz);
+void     dk_img_pool_drain_slot(DkImgPool *p, uint32_t slot);
 void     dk_img_pool_reset(DkImgPool *p);
 
 /* Upload ring (CPU-uncached, GPU-cached) for staging textures, vertices, indices, UBOs. */

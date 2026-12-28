@@ -75,21 +75,141 @@ void dk_img_pool_destroy(DkImgPool *p)
 
 uint32_t dk_img_pool_alloc(DkImgPool *p, uint32_t sz, uint32_t align)
 {
+    uint32_t i, best = UINT32_MAX, best_pad = 0, best_waste = UINT32_MAX;
     uint32_t off;
-    if (!p || !p->mem)
+    if (!p || !p->mem || sz == 0)
         return UINT32_MAX;
     if (align < 1u) align = 1u;
+
+    /* First search coalesced free list (best-fit) to avoid OOM during texture churn. */
+    for (i = 0; i < p->free_count; i++) {
+        uint32_t start = align_up(p->free_list[i].off, align);
+        uint32_t pad = start - p->free_list[i].off;
+        if (pad <= p->free_list[i].size && p->free_list[i].size - pad >= sz) {
+            uint32_t waste = p->free_list[i].size - pad - sz;
+            if (waste < best_waste) {
+                best = i;
+                best_pad = pad;
+                best_waste = waste;
+                if (waste == 0 && pad == 0)
+                    break;
+            }
+        }
+    }
+    if (best != UINT32_MAX) {
+        uint32_t blk_off = p->free_list[best].off;
+        uint32_t blk_sz = p->free_list[best].size;
+        uint32_t ret = blk_off + best_pad;
+        uint32_t tail_off = ret + sz;
+        uint32_t tail_sz = (blk_off + blk_sz) - tail_off;
+        if (best_pad > 0 && tail_sz > 0 && p->free_count < DK_IMG_MAX_FREE) {
+            p->free_list[best].size = best_pad;
+            p->free_list[p->free_count].off = tail_off;
+            p->free_list[p->free_count].size = tail_sz;
+            p->free_count++;
+        } else if (best_pad > 0) {
+            p->free_list[best].size = best_pad;
+        } else if (tail_sz > 0) {
+            p->free_list[best].off = tail_off;
+            p->free_list[best].size = tail_sz;
+        } else {
+            p->free_list[best] = p->free_list[--p->free_count];
+        }
+        p->free_bytes -= sz;
+        return ret;
+    }
+
     off = align_up(p->off, align);
-    if (off + sz > p->size)
+    if (off > p->size || sz > p->size - off)
         return UINT32_MAX;
     p->off = off + sz;
     return off;
 }
 
+void dk_img_pool_free(DkImgPool *p, uint32_t off, uint32_t sz)
+{
+    uint32_t i;
+    if (!p || sz == 0 || off >= p->size)
+        return;
+    if (sz > p->size - off)
+        sz = p->size - off;
+
+    /* Shrink high-water mark immediately if at the top. */
+    if (off + sz == p->off) {
+        p->off = off;
+        for (;;) {
+            int merged = 0;
+            for (i = 0; i < p->free_count; i++) {
+                if (p->free_list[i].off + p->free_list[i].size == p->off) {
+                    p->off = p->free_list[i].off;
+                    p->free_bytes -= p->free_list[i].size;
+                    p->free_list[i] = p->free_list[--p->free_count];
+                    merged = 1;
+                    break;
+                }
+            }
+            if (!merged)
+                break;
+        }
+        return;
+    }
+
+    /* Coalesce with any adjacent free block. */
+    for (i = 0; i < p->free_count; i++) {
+        DkImgFreeBlk *b = &p->free_list[i];
+        if (b->off + b->size == off) {
+            b->size += sz;
+            p->free_bytes += sz;
+            return;
+        }
+        if (off + sz == b->off) {
+            b->off = off;
+            b->size += sz;
+            p->free_bytes += sz;
+            return;
+        }
+    }
+    if (p->free_count < DK_IMG_MAX_FREE) {
+        p->free_list[p->free_count].off = off;
+        p->free_list[p->free_count].size = sz;
+        p->free_count++;
+        p->free_bytes += sz;
+    }
+}
+
+void dk_img_pool_defer_free(DkImgPool *p, uint32_t off, uint32_t sz)
+{
+    uint32_t s;
+    if (!p || sz == 0)
+        return;
+    s = p->cur_slot % DK_IMG_DEFER_SLOTS;
+    if (p->defer_count[s] < DK_IMG_DEFER_MAX) {
+        DkImgFreeBlk *b = &p->defer_list[s][p->defer_count[s]++];
+        b->off = off;
+        b->size = sz;
+    }
+}
+
+void dk_img_pool_drain_slot(DkImgPool *p, uint32_t slot)
+{
+    uint32_t s, i;
+    if (!p)
+        return;
+    s = slot % DK_IMG_DEFER_SLOTS;
+    p->cur_slot = s;
+    for (i = 0; i < p->defer_count[s]; i++)
+        dk_img_pool_free(p, p->defer_list[s][i].off, p->defer_list[s][i].size);
+    p->defer_count[s] = 0;
+}
+
 void dk_img_pool_reset(DkImgPool *p)
 {
-    if (p)
+    if (p) {
         p->off = 0;
+        p->free_count = 0;
+        p->free_bytes = 0;
+        memset(p->defer_count, 0, sizeof(p->defer_count));
+    }
 }
 
 /* ── Upload Ring ───────────────────────────────────────────────────── */
@@ -420,7 +540,8 @@ static uint64_t hash_guest_tex(uint32_t va, uint32_t pal_va, uint32_t w, uint32_
     if (est > (4u << 20)) est = (4u << 20);
 
     base = (const uint8_t *)((uintptr_t)g_xbox_mem_offset + va);
-    if (est <= 4096) {
+    /* Full hash up to 64 KiB so dynamic font/UI atlases always detect updates. */
+    if (est <= 65536u) {
         hash = dk_fnv1a64(hash, base, est);
     } else {
         step = est / 64u;
@@ -567,16 +688,24 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
         }
     }
 
-    /* Allocate a new cache entry (or evict the oldest unused entry). */
+    /* Allocate a new cache entry (or evict the oldest unused entry past GPU flight). */
     if (!slot) {
         if (tc->entry_count < DK_TEX_SLOTS) {
             slot = &tc->entries[tc->entry_count++];
             slot->desc_id = dk_tex_alloc_desc(tc);
         } else {
-            uint32_t oldest = 0;
-            for (i = 1; i < DK_TEX_SLOTS; i++)
-                if (tc->entries[i].last_used < tc->entries[oldest].last_used)
-                    oldest = i;
+            uint32_t oldest = UINT32_MAX;
+            /* Prefer entries not referenced by the last 3 in-flight frames. */
+            for (i = 0; i < DK_TEX_SLOTS; i++) {
+                if (frame_id - tc->entries[i].last_used >= 4u) {
+                    if (oldest == UINT32_MAX || tc->entries[i].last_used < tc->entries[oldest].last_used)
+                        oldest = i;
+                }
+            }
+            if (oldest == UINT32_MAX) {
+                /* All slots active recently: avoid clobbering a descriptor in-flight. */
+                return dkMakeTextureHandle(tc->white_desc, samp_id);
+            }
             slot = &tc->entries[oldest];
         }
     }
@@ -598,6 +727,12 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             uint32_t off;
             uint32_t need_sz, need_al;
 
+            /* Defer-free previous image memory so in-flight draws remain safe. */
+            if (slot->has_img && slot->alloc_bytes > 0) {
+                dk_img_pool_defer_free(tc->img_pool, slot->img_off, slot->alloc_bytes);
+                slot->alloc_bytes = 0;
+            }
+
             dkImageLayoutMakerDefaults(&lm, tc->dev);
             lm.type = is_cube ? DkImageType_Cubemap : DkImageType_2D;
             lm.format = want_fmt;
@@ -612,8 +747,10 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             if (off == UINT32_MAX) {
                 static int oom_logged;
                 if (oom_logged++ < 5)
-                    fprintf(stderr, "  [DK] image pool full (%u/%u KiB) for tex 0x%08X %ux%u fmt=0x%02X\n",
-                            tc->img_pool->off >> 10, tc->img_pool->size >> 10, tex_va, w, h, fmt);
+                    fprintf(stderr, "  [DK] image pool full (%u/%u KiB, free=%uK) for tex 0x%08X %ux%u fmt=0x%02X\n",
+                            tc->img_pool->off >> 10, tc->img_pool->size >> 10,
+                            tc->img_pool->free_bytes >> 10, tex_va, w, h, fmt);
+                slot->has_img = 0;
                 return dkMakeTextureHandle(tc->white_desc, samp_id);
             }
             dkImageInitialize(&slot->img, &layout, tc->img_pool->mem, off);

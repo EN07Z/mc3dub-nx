@@ -10,7 +10,7 @@
 #include "dk_tex.h"
 #include "nv2a_backend.h"
 
-#define DK_MAX_SURFS 32u
+#define DK_MAX_SURFS 64u
 
 typedef struct {
     uint32_t    va;
@@ -18,6 +18,7 @@ typedef struct {
     uint32_t    vw, vh;       /* drawn width/height (e.g. 720x480) */
     uint32_t    pw, ph;       /* active scaled physical pixels */
     uint32_t    alloc_pw, alloc_ph; /* allocated DkImage dimensions */
+    uint32_t    img_off, img_bytes; /* offset/size in img_pool for safe free */
     uint32_t    aa_sx, aa_sy;
     uint32_t    drawn_seq;    /* bumped on draw/clear */
     uint32_t    cload_seq;    /* seq of colour image loaded into this zeta */
@@ -48,5 +49,7 @@ DkSurf *dk_surf_get_color(DkSurfCache *sc, const Nv2aSurface *s, uint32_t color_
 DkSurf *dk_surf_get_depth(DkSurfCache *sc, uint32_t zeta_va, uint32_t w, uint32_t h,
                           uint32_t pw, uint32_t ph);
 DkSurf *dk_surf_find_by_va(DkSurfCache *sc, uint32_t va);
+DkSurf *dk_surf_find_color_by_va(DkSurfCache *sc, uint32_t va);
+DkSurf *dk_surf_find_depth_by_va(DkSurfCache *sc, uint32_t va);
 
 #endif /* NV2A_DK_SURF_H */

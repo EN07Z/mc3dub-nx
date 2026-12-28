@@ -166,8 +166,8 @@ void dk_state_from_regs(const uint32_t *r,
     dkRasterizerStateDefaults(rast);
     rast->depthClampEnable = 1; /* NV2A clamps depth instead of clipping */
     rast->cullMode = cull_en ? dk_conv_cull_face(cull_face ? cull_face : 0x0405u) : DkFace_None;
-    /* Top-first rows (OriginUpperLeft) mirror triangle winding, matching nv2a_gl.c. */
-    rast->frontFace = (front_face == 0x0901u) ? DkFrontFace_CW : DkFrontFace_CCW;
+    /* True OriginUpperLeft (sw.y=0 -> row 0) preserves NV2A screen-space winding directly. */
+    rast->frontFace = (front_face == 0x0900u) ? DkFrontFace_CW : DkFrontFace_CCW;
 
     dkDepthStencilStateDefaults(ds);
     ds->depthTestEnable = depth_en ? 1 : 0;
