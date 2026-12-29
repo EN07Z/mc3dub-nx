@@ -1258,6 +1258,7 @@ static uint32_t cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h,
         lm.dimensions[1] = size;
         lm.dimensions[2] = 6;
         lm.mipLevels = 1;
+        dk_fix_tile_size(&lm, size);
         dkImageLayoutInitialize(&layout, &lm);
         sz = (uint32_t)dkImageLayoutGetSize(&layout);
         off = dk_img_pool_alloc(&g_dk.img_pool, sz, dkImageLayoutGetAlignment(&layout));

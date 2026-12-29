@@ -688,9 +688,12 @@ static uint32_t bytes_hash(uint32_t va, uint32_t bytes)
             h = (h ^ mem[i]) * 1099511628211ull;
         return (uint32_t)(h ^ (h >> 32));
     }
-    step = bytes / 16u;
+    step = bytes / 24u;
     if (step < 8u) step = 8u;
     step &= ~7u;
+    /* Keep step an odd multiple of 8 bytes so samples sweep across X and Y
+     * instead of landing on column x=0 of every Nth scanline. */
+    if (bytes >= 256u) step |= 8u;
     for (i = 0; i + 8u <= bytes; i += step) {
         uint64_t w;
         memcpy(&w, mem + i, 8);
@@ -912,8 +915,8 @@ static void upload_one_layer(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
         return;
     }
 
-    /* Direct fast path for linear A8R8G8B8 (0x12) without intermediate decode buffer. */
-    if (fmt == 0x12u && pitch >= w * 4u) {
+    /* Direct fast path for linear A8R8G8B8 (0x12) and X8R8G8B8 (0x1E) without intermediate decode buffer. */
+    if ((fmt == 0x12u || fmt == 0x1Eu) && pitch >= w * 4u) {
         uint32_t row_bytes = w * 4u;
         uint32_t total = row_bytes * h;
         DkGpuAddr gpu = 0;
@@ -922,12 +925,22 @@ static void upload_one_layer(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             DkCopyBuf src = { gpu, 0u, 0u };
             DkImageRect rect = { 0, 0, 0, w, h, 1 };
             const uint8_t *sp = mem + va;
-            if (pitch == row_bytes) {
-                memcpy(dst, sp, total);
+            if (fmt == 0x12u) {
+                if (pitch == row_bytes) {
+                    memcpy(dst, sp, total);
+                } else {
+                    uint32_t y;
+                    for (y = 0; y < h; y++)
+                        memcpy(dst + (size_t)y * row_bytes, sp + (size_t)y * pitch, row_bytes);
+                }
             } else {
-                uint32_t y;
-                for (y = 0; y < h; y++)
-                    memcpy(dst + (size_t)y * row_bytes, sp + (size_t)y * pitch, row_bytes);
+                uint32_t y, x;
+                for (y = 0; y < h; y++) {
+                    const uint32_t *srow = (const uint32_t *)(sp + (size_t)y * pitch);
+                    uint32_t *drow = (uint32_t *)(dst + (size_t)y * row_bytes);
+                    for (x = 0; x < w; x++)
+                        drow[x] = srow[x] | 0xFF000000u;
+                }
             }
             dkCmdBufCopyBufferToImage(cb, &src, dst_view, &rect, 0);
             tc->transfers_dirty = 1;
@@ -1113,11 +1126,12 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             return h;
         }
 
-        /* Compute content hash: fast 16-point sample for static textures (already
-         * hashes every 8 bytes for <= 128 B textures); full hash only for dynamic textures. */
+        /* Compute content hash: linear CPU-written textures (Bink movies, UI)
+         * and dynamic textures always use full dual-chain hash (matches nv2a_gl.c);
+         * static swizzled/DXT textures use fast sampled hash. */
         {
             uint32_t own = is_cube ? (face_bytes * 6u) : tex_own_bytes(fmt, w, h, pitch, levels);
-            if (!is_cube && must_recheck) {
+            if (!is_cube && (is_lin || must_recheck)) {
                 hash32 = bytes_hash_full(tex_va, own);
                 tc->stat_h_full++;
             } else {
@@ -1240,8 +1254,10 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             lm.dimensions[1] = h;
             lm.dimensions[2] = is_cube ? 6u : 0u;
             lm.mipLevels = n_mips;
-            if (n_mips == 1u && !is_cube)
-                dk_fix_tile_size(&lm, dxt_ok ? ((h + 3u) / 4u) : h);
+            /* Apply deko3d 0.5.0 tile-height fix unconditionally for all 2D and
+             * cubemap textures (including mipmapped DXT h=32 signs where rows=8
+             * triggers TwoGobs vs OneGob mismatch and blacks out half of mip 0). */
+            dk_fix_tile_size(&lm, dxt_ok ? ((h + 3u) / 4u) : h);
             dkImageLayoutInitialize(&layout, &lm);
             need_sz = (uint32_t)dkImageLayoutGetSize(&layout);
             need_al = dkImageLayoutGetAlignment(&layout);

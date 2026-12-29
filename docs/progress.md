@@ -249,9 +249,32 @@
   - Visually verified 100% pixel-identical 720p & 1080p driving/L/Map/Pause screenshots (zero minimap border, zero pink L layer, crisp reflections/lighting).
   - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r10-deko3d-30fps-locked\`.
 
+### 2026-12-29 — `r11-deko3d-visual-fixes` (Half-Black Signs, Blank Intro Movies & Garage UI Zoom)
+- **Real Switch hardware confirmation on `r10-deko3d-30fps-locked`**:
+  - User screenshot confirmed **locked `FPS 30` with `CPU [52% 34% 17% 49%] 52%@1018.3 | GPU 73%@384.0 | RAM 16%@1329.1`** during a 6-car San Diego race (`POS 6/6`).
+  - User reported 3 visual bugs (with video & two screenshots): (1) UI zooms in/out when switching cars in Buy Vehicles; (2) building signs (`PARKING`, Hank's `HOTEL`) render half-black; (3) Rockstar Games intro is blank at boot.
+- **Root causes diagnosed (RenderDoc `capture_01_frame5926.rdc` + live boot/video analysis)**:
+  1. **Half-black building signs (`dk_tex.c:1231`, `nv2a_dk.c:1259`)**:
+     - Captured Hank's Hotel in RenderDoc (`r37_rdc_r10\capture_01_frame5926.rdc`, event `2953`, `TEX 70947 64x32 BC1_UNORM mips=4`). Mip 0 (`64x32`) had `x=0..31` intact (`LET`) and `x=32..63` (`OH`) `0/1024` solid black, while mip 1 (`32x16`) had the complete `LETOH` (`HOTEL`) intact.
+     - Frame-wide BC audit proved **4/4 `(64x32, mips=4, BC1)`** and **`(32x32, mips=4, BC3)`** were half-black while `mips=1` textures of the exact same dimensions were 100% intact.
+     - Exact cause: `dk_tex.c` guarded `dk_fix_tile_size()` with `if (n_mips == 1u && !is_cube)`. Because `h = 32` DXT (`rows = 32/4 = 8`) is the **only** power-of-two height where `deko3d` 0.5.0 shrinks level 0's tile height from `TwoGobs` (16 rows) to `OneGob` (8 rows) while leaving the TIC descriptor/engine at `TwoGobs`, skipping `dk_fix_tile_size()` when `n_mips > 1` corrupted all mipmapped `h = 32` DXT building signs identically on real Switch hardware and Ryujinx.
+     - **Fix**: Call `dk_fix_tile_size(&lm, dxt_ok ? ((h + 3u) / 4u) : h)` unconditionally in `dk_tex.c` (matching `plume_deko3d.cpp`) and `dk_fix_tile_size(&lm, size)` for dynamic cubemaps in `nv2a_dk.c`.
+  2. **Blank Rockstar Games & Rockstar San Diego intro movies (`dk_tex.c`)**:
+     - `rockstar.bik` (209 frames) and `sdlogo.bik` (239 frames) keep `bink_native.c`'s CPU `BinkCopyToBuffer` path into a `640x480` linear (`is_lin=1`) guest texture (`1,228,800 B`).
+     - `dk_tex.c:1091` only called `bytes_hash_full()` for `must_recheck` (omitting `is_lin`, unlike `nv2a_gl.c:1309`). Its 16-point `bytes_hash()` used `step = 1,228,800 / 16 = 76,800 = 30 * 2560`, landing **solely on column `x = 0..1`** (pure black border) on every frame — live boot telemetry showed `tx(st=0 fa=0 hs=147 hf=0 up=0)` across `rockstar.bik` and `hs=142 hf=0 up=1` across `sdlogo.bik` (frozen on black Frame 0).
+     - **Fix**: Always call `bytes_hash_full()` for linear (`is_lin`) textures (zero overhead during 3D racing: `hf=0` confirmed), use an odd 8-byte stride (`step |= 8u`) in `bytes_hash()` so sampled hashes sweep across X and Y, and add a single-pass fast upload path for linear `0x1E` (`X8R8G8B8`, ORing `0xFF000000u` straight into the upload ring).
+  3. **Garage UI zooming in/out when switching cars (`tools/dk_shaders.py`, `fixed:fs_fill_steady`)**:
+     - Frame-by-frame analysis of the Switch garage video (`z_025..z_041`) showed that `r8`'s trimmed 16-tap single-column `fs_fill_steady` (`lit <= 5`) falsely tripped `bars() == true` (`lit16 = 0/16`) when the dark garage tire stack scrolled past the right edge while the left UI margin was dark outside the rounded frame box — zooming the 16:9 UI into `u_crop` and back out after the next car arrived.
+     - **Fix**: Restored the full `3 × 12` (72-tap) grid across both outer bands on the `1×1` steady target (`< 0.001 ms`), tightened detection to require **both** bands genuinely black (`litL <= 1 && litR <= 1`, since loading-screen circles are already frozen via `fill_freeze`), and added a `3×3` interior probe to hold `steady` unchanged across full-screen fade-to-black transitions. Rebuilt **`mc3dub.dkpk` = 199 DKSH modules (351.8 KiB, 0 failures)**.
+- **Verification (`r38_720p_r11_verify` + RenderDoc `capture_01_frame6159.rdc`, `r39..r43` 1080p, full 297-frame Switch video simulation)**:
+  - **Building signs**: `r38\hotel_fixed_225s.png` shows the complete glowing vertical **`H O T E L`** sign on Hank's Hotel (and vertical `MOTEL` sign in menus); RenderDoc BC audit dropped half-black `(64x32, mips=4, BC1)` from **4/4 → 0/4** and `(32x32, mips=4, BC3)` to **0**.
+  - **Boot intro movies**: `r38\boot_21s.png` (yellow **Rockstar Games** logo), `r38\boot_29s.png` (purple **Rockstar San Diego** logo), and `r38\boot_40s.png` (**MC3 Intro**) all render crisply from boot (`hf` active during boot movies, `hf=0` during 3D racing).
+  - **Garage UI zoom**: Exact shader simulation across all 297 frames (10 fps) of the user's Switch garage recording dropped false-zoomed frames from **19 (`r10`) → 0 (`r11`)** with an 8× safety margin (`min(max(litL, litR)) = 8/36` vs threshold `<= 1/36`).
+  - **Performance & hygiene**: Preserved `r10` 30 FPS performance (`r38` 720p racing `game:0=32%`, `tx(hf=0)`, `m=0`, zero `progcache_missing.bin`; `r40` 1080p `1920x1080`, `Core0 main frame: work=8.08–8.72 ms/f`, `tx(hf=0)`, `m=0`, zero `progcache_missing.bin`).
+  - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r11-deko3d-visual-fixes\` (remember to copy BOTH `mcdub3remix-nx-eur.nro` AND updated `shaders/mc3dub.dkpk`!).
+
 ### Next Steps
-- Test `build\r10-deko3d-30fps-locked\` on real Nintendo Switch hardware in handheld (720p) and docked (1080p) modes (console decides final FPS, especially Cortex-A57 L1I/ITLB/L2 gains from `.text.hot` packing and `0` `mrs tpidrro_el0` stalls). Check Core 0 % and FPS in dense downtown San Diego 6-car + police chases via SaltyNX Status Monitor Overlay.
-- If any specific scene still dips on console, uncomment `MC3_PERF=5` in `mcdub3remix_env.txt` for a short race and share `mcdub3remix_log.txt` for exact Cortex-A57 `Core0 main frame: work=... ms/f` measurements.
+- Test `build\r11-deko3d-visual-fixes\` on real Nintendo Switch hardware (make sure to replace both `mcdub3remix-nx-eur.nro` and `shaders/mc3dub.dkpk`): verify Rockstar Games / Rockstar San Diego boot intros, `PARKING` / Hank's `HOTEL` signs, and Buy Vehicles car switching while keeping `r10`'s locked 30 FPS.
 - Extended playthrough (career progression, Atlanta/Detroit/Tokyo, rain, garage customization) to capture any remaining `ProgRec`s via `progcache_missing.bin` into `mc3dub.dkpk`.
 - Complete remaining optional parity items (`hd_pack` background upload hook, `RECOMP_GL_UI_SCALE`, `RECOMP_GL_DUMP` / F12 frame dumps, and removing `MC3_VULKAN` from Switch build options once signed off).
 

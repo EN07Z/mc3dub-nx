@@ -349,19 +349,40 @@ layout(std140, binding = 0) uniform FixedU {
     vec4 pad[8];
 };
 layout(location = 0) out vec4 oColor;
-bool bars() {
-    int lit = 0;
-    for (int k = 0; k < 8; k++) {
-        float v = mix(u_full.z, u_full.w, (float(k) + 0.5) / 8.0);
-        vec3 a = texture(u_tex, vec2(u_band.x, v)).rgb;
-        vec3 b = texture(u_tex, vec2(u_band.y, v)).rgb;
-        if (max(a.r, max(a.g, a.b)) > 0.008) lit++;
-        if (max(b.r, max(b.g, b.b)) > 0.008) lit++;
-    }
-    return lit <= 5;
-}
 void main() {
-    float s = texture(u_state, vec2(0.5)).r + (bars() ? 0.125 : -0.125);
+    float cur = texture(u_state, vec2(0.5)).r;
+    /* Probe interior first: if the whole frame is black (fade-to-black),
+     * hold the current fill state so transitions never trigger a false zoom. */
+    bool has_pic = false;
+    for (int iy = 0; iy < 3 && !has_pic; iy++) {
+        float cv = mix(u_full.z, u_full.w, (float(iy) + 1.0) / 4.0);
+        for (int ix = 0; ix < 3; ix++) {
+            float cu = mix(u_full.x, u_full.y, (float(ix) + 1.5) / 5.0);
+            vec3 c = texture(u_tex, vec2(cu, cv)).rgb;
+            if (max(c.r, max(c.g, c.b)) > 0.012) { has_pic = true; break; }
+        }
+    }
+    if (!has_pic) {
+        oColor = vec4(cur);
+        return;
+    }
+    /* Full 3 x 12 grid across both side bands (matches nv2a_gl.c geometry),
+     * requiring BOTH outer bands to be genuinely black (<= 1 lit sample per
+     * side of 36). Loading-screen circles are already frozen via fill_freeze,
+     * so dark 16:9 garage scenes with checkerboard borders never false-zoom. */
+    int litL = 0, litR = 0;
+    for (int k = 0; k < 12; k++) {
+        float v = mix(u_full.z, u_full.w, (float(k) + 0.5) / 12.0);
+        for (int c = -1; c <= 1; c++) {
+            float du = float(c) * 0.3 * u_band.z;
+            vec3 a = texture(u_tex, vec2(u_band.x + du, v)).rgb;
+            vec3 b = texture(u_tex, vec2(u_band.y + du, v)).rgb;
+            if (max(a.r, max(a.g, a.b)) > 0.008) litL++;
+            if (max(b.r, max(b.g, b.b)) > 0.008) litR++;
+        }
+    }
+    bool is_43 = (litL <= 1) && (litR <= 1);
+    float s = cur + (is_43 ? 0.125 : -0.125);
     oColor = vec4(clamp(s, 0.0, 1.0));
 }
 """,
