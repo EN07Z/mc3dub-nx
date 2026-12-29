@@ -860,7 +860,7 @@ static int game_main(void)
 #endif
     xbox_gil_mark_main();   /* the frame-rate thread (RECOMP_GIL_EAGER) */
     xbox_gil_enter();       /* one guest thread runs lifted code at a time */
-    xbe_entry_point();
+    xbox_call_guest(xbe_entry_point);
     xbox_gil_leave();
 
     printf("Guest returned. Cleaning up.\n");

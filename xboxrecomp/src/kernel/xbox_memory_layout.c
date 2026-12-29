@@ -1168,6 +1168,21 @@ void recomp_spin_wake(void)
     pthread_cond_broadcast(&s_hw_cond);
     pthread_mutex_unlock(&s_hw_lock);
 }
+
+void xbox_nv2a_kick_put(void)
+{
+    if (!__atomic_load_n(&s_hw_sleepers, __ATOMIC_RELAXED))
+        return;
+    volatile uint32_t *regs = (volatile uint32_t *)
+        ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u);
+    if (*(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT) ==
+        *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET))
+        return;
+    pthread_mutex_lock(&s_hw_lock);
+    s_hw_wakes++;
+    pthread_cond_broadcast(&s_hw_cond);
+    pthread_mutex_unlock(&s_hw_lock);
+}
 #else
 void recomp_spin_wake(void)
 {
@@ -1176,6 +1191,8 @@ void recomp_spin_wake(void)
     if (*pfb & 0x00010000u)
         *pfb &= ~0x00010000u;
 }
+
+void xbox_nv2a_kick_put(void) { }
 #endif
 
 static void nv2a_thread_pause(int busy)
@@ -3923,3 +3940,30 @@ HANDLE xbox_GetMappingHandle(void)
 {
     return g_mapping_handle;
 }
+
+#if defined(__SWITCH__) && defined(__aarch64__)
+extern void xbox_call_guest_asm(void (*fn)(void), uintptr_t mem_base, void *cpu);
+__asm__(
+    ".section .text.hot, \"ax\", %progbits\n"
+    ".align 2\n"
+    ".global xbox_call_guest_asm\n"
+    ".type xbox_call_guest_asm, %function\n"
+    "xbox_call_guest_asm:\n"
+    "    stp x29, x30, [sp, #-32]!\n"
+    "    stp x27, x28, [sp, #16]\n"
+    "    mov x29, sp\n"
+    "    mov x9,  x0\n"
+    "    mov x27, x1\n"
+    "    mov x28, x2\n"
+    "    blr x9\n"
+    "    ldp x27, x28, [sp, #16]\n"
+    "    ldp x29, x30, [sp], #32\n"
+    "    ret\n"
+    ".size xbox_call_guest_asm, .-xbox_call_guest_asm\n"
+);
+
+void xbox_call_guest(void (*fn)(void))
+{
+    xbox_call_guest_asm(fn, (uintptr_t)g_xbox_mem_offset, (void *)&g_recomp_cpu);
+}
+#endif

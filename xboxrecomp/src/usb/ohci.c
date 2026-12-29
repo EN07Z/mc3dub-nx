@@ -963,7 +963,7 @@ static int ohci_call_isr(OhciController *hc)
     g_esp -= 4; *(uint32_t *)(mem + g_esp) = 0xDEADBEEFu;  /* return address */
 
     xbox_gil_isr_begin();          /* the ISR is guest code: one CPU, run to completion */
-    fn();
+    xbox_call_guest(fn);
     xbox_gil_isr_end();
 
     xbox_worker_stack_free(slot);

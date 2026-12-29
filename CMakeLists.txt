@@ -105,6 +105,13 @@ set(MC3_SOURCES
 )
 if(NINTENDO_SWITCH)
     list(APPEND MC3_SOURCES src/switch_nx.c src/switch_saltynx.c)
+    if(MC3_GAME STREQUAL "remix" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/games/remix/recomp_fast_nx.c")
+        list(APPEND MC3_SOURCES src/games/remix/recomp_fast_nx.c)
+    endif()
+endif()
+option(MC3_FUNC_PROF "Build with Core 0 function-level profiler (dev only)" OFF)
+if(MC3_FUNC_PROF)
+    list(APPEND MC3_SOURCES src/mc3_func_prof.c)
 endif()
 if(WIN32)
     list(APPEND MC3_SOURCES src/windows_host.c)   # settings, disc, log when double-clicked
@@ -211,13 +218,23 @@ if(NINTENDO_SWITCH)
     # - -fvisibility=hidden: eliminate GOT double-indirection under -fPIE.
     # - -fno-math-errno/-fno-trapping-math: single-insn hardware fsqrt/frint*.
     # - -fomit-frame-pointer: free x29 and drop mov x29, sp across 21k functions.
+    # - -ffixed-x27/-ffixed-x28 + RECOMP_FIXED_REGS=1: pin g_xbox_mem_offset in
+    #   x27 and &g_recomp_cpu in x28 across all lifted code via xbox_call_guest,
+    #   eliminating >15k mrs tpidrro_el0 and >26k adrp/ldr reloads in hot code.
     list(APPEND MC3_GEN_FLAGS
         "-DRECOMP_MEM_VOLATILE="
+        "-DRECOMP_FIXED_REGS=1"
+        "-ffixed-x27"
+        "-ffixed-x28"
         "-fvisibility=hidden"
         "-fno-math-errno"
         "-fno-trapping-math"
         "-fomit-frame-pointer"
     )
+    # Manual override / pass-through TUs called from lifted code must preserve
+    # x27/x28 without reading them (so host callers like main.c stay safe).
+    set_property(SOURCE ${MC3_MANUAL_C} src/difftest.c src/bink_native.c
+        APPEND PROPERTY COMPILE_OPTIONS "-ffixed-x27" "-ffixed-x28")
 endif()
 # Debug info for the lifted C is gigabytes per build tree. Off by default:
 # backtraces and gdb breakpoints still name every sub_XXXXXXXX (symbols stay);
@@ -226,7 +243,22 @@ option(MC3_GEN_DEBUGINFO "Debug info (-g) for the lifted code" OFF)
 if(NOT MC3_GEN_DEBUGINFO)
     list(APPEND MC3_GEN_FLAGS "-g0")
 endif()
+if(MC3_FUNC_PROF)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE MC3_FUNC_PROF=1)
+    list(APPEND MC3_GEN_FLAGS
+        "-finstrument-functions"
+        "-finstrument-functions-exclude-file-list=recomp_types.h,arm_neon.h,math.h,xbox_memory_layout.h"
+    )
+    set_property(SOURCE ${MC3_MANUAL_C} APPEND PROPERTY COMPILE_OPTIONS
+        "-finstrument-functions"
+        "-finstrument-functions-exclude-file-list=recomp_types.h,arm_neon.h,math.h,xbox_memory_layout.h"
+    )
+endif()
 set_source_files_properties(${MC3_GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "${MC3_GEN_FLAGS}")
+if(NINTENDO_SWITCH AND MC3_GAME STREQUAL "remix" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/games/remix/recomp_fast_nx.c")
+    set_source_files_properties(src/games/remix/recomp_fast_nx.c PROPERTIES COMPILE_OPTIONS
+        "-O3;-fno-strict-aliasing;-fwrapv;-ffp-contract=off;-DRECOMP_MEM_VOLATILE=;-DRECOMP_FIXED_REGS=1;-ffixed-x27;-ffixed-x28;-fvisibility=hidden;-fno-math-errno;-fno-trapping-math;-fomit-frame-pointer;-g0")
+endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE m)
 
 # Movies: FFmpeg decodes Bink video in place of the lifted decoder

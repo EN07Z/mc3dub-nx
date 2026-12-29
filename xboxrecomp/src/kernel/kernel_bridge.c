@@ -917,9 +917,9 @@ void recomp_preempt(void)
     recomp_spin_yield();
 }
 
-#define GUEST_CALL(f) do { xbox_gil_enter(); (f)(); xbox_gil_leave(); } while (0)
+#define GUEST_CALL(f) do { xbox_gil_enter(); xbox_call_guest(f); xbox_gil_leave(); } while (0)
 /* An interrupt or DPC routine: guest code under the lock, never pre-empted. */
-#define GUEST_CALL_ATOMIC(f) do { xbox_gil_enter(); t_gil_nopreempt++; (f)(); \
+#define GUEST_CALL_ATOMIC(f) do { xbox_gil_enter(); t_gil_nopreempt++; xbox_call_guest(f); \
                                   t_gil_nopreempt--; xbox_gil_leave(); } while (0)
 
 void xbox_gil_isr_begin(void) { xbox_gil_enter(); t_gil_nopreempt++; }
@@ -2880,7 +2880,7 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     t_gil_nopreempt++;
     if (dpc_va == g_vblank_dpc)
         xbox_Nv2aVblankRelease();
-    fn();
+    xbox_call_guest(fn);
     t_gil_nopreempt--;
     xbox_gil_leave();
     return 1;
@@ -10427,9 +10427,11 @@ static int kernel_call_tries_first(int slot)
     if (slot < 0 || slot >= XBOX_KERNEL_THUNK_TABLE_SIZE)
         return 0;
     {
-        const char *e = getenv("RECOMP_KERNEL_FAST");
         static int on = -1;
-        if (on < 0) on = !(e && *e == '0');
+        if (on < 0) {
+            const char *e = getenv("RECOMP_KERNEL_FAST");
+            on = !(e && *e == '0');
+        }
         if (!on) return 0;
     }
     ord = g_slot_ordinals[slot];
@@ -10638,12 +10640,11 @@ static void kernel_thunk_dispatch_body(void)
         fflush(stderr);
     }
 
-    {
+    if (!xbox_log_quiet() && g_kernel_call_count > 200) {
         static DWORD last_summary_tick = 0;
         DWORD now = GetTickCount();
         if (last_summary_tick == 0) last_summary_tick = now;
-        if (now - last_summary_tick >= 2000 && g_kernel_call_count > 200
-                && !xbox_log_quiet()) {
+        if (now - last_summary_tick >= 2000) {
             fprintf(stderr, "  [KERNEL] summary: %lld total calls, latest ordinal %u (slot %d) esp=0x%08X\n",
                     g_kernel_call_count, ordinal, slot, g_esp);
             /* And which ones, ranked. "Latest" names whatever the sample

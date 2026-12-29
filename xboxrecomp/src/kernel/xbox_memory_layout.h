@@ -220,6 +220,8 @@ void xbox_Nv2aVblankRelease(void);
 void xbox_Nv2aVblankDrop(void);
 /* Called by a project's wrapper around the title's vblank handler. */
 void xbox_Nv2aVblankTaken(void);
+/* Fast pushbuffer wake after DMA_PUT advances (no NV2A_ACK scan). */
+void xbox_nv2a_kick_put(void);
 
 /* Route guest addresses [lo, hi) to a device model for code lifted with
  * tools.recomp --mmio-sections (its MMIO_RD/MMIO_WR accessors call
@@ -586,6 +588,16 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va);
  * Returns NULL if file mapping is not available.
  */
 HANDLE xbox_GetMappingHandle(void);
+
+/* Host-to-guest trampoline: on Switch AArch64 loads fixed registers
+ * x27 = g_xbox_mem_offset and x28 = &g_recomp_cpu (saving/restoring the
+ * caller's callee-saved x27/x28) so lifted code compiled with
+ * -ffixed-x27 -ffixed-x28 never emits mrs tpidrro_el0 or adrp/ldr reloads. */
+#if defined(__SWITCH__) && defined(__aarch64__)
+void xbox_call_guest(void (*fn)(void));
+#else
+static inline void xbox_call_guest(void (*fn)(void)) { fn(); }
+#endif
 
 #ifdef __cplusplus
 }

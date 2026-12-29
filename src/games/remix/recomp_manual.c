@@ -187,6 +187,10 @@ static void fence_spin_hook(void)
 extern void sub_004165A0_gen(void);
 extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 extern int xbox_gil_is_main(void);
+#ifdef MC3_FUNC_PROF
+extern void mc3_prof_work_end(int is_main);
+extern void mc3_prof_work_start(int is_main);
+#endif
 void sub_004165A0(void)
 {
     static uint32_t sem_va;
@@ -216,7 +220,13 @@ void sub_004165A0(void)
     }
     if (perf_on < 0)
         perf_on = (getenv("MC3_PERF") != NULL);
-    do_perf = perf_on && !save_target && xbox_gil_is_main();
+    {
+        int is_main = !save_target && xbox_gil_is_main();
+#ifdef MC3_FUNC_PROF
+        mc3_prof_work_end(is_main);
+#endif
+        do_perf = perf_on && is_main;
+    }
     if (do_perf) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -239,6 +249,9 @@ void sub_004165A0(void)
         t_fence_fixed = save_fixed;
         recomp_set_spin_hook(save_target ? fence_spin_hook : NULL);
     }
+#ifdef MC3_FUNC_PROF
+    mc3_prof_work_start(!save_target && xbox_gil_is_main());
+#endif
     if (do_perf) {
         struct timespec ts;
         uint64_t t_exit;
