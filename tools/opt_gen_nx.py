@@ -85,6 +85,11 @@ NATIVE_OVERRIDES = {
     "sub_000DD480",  # MC3 Mesh::DrawBuckets (15.0% incl)
     "sub_000DD550",  # MC3 Mesh::DrawBucketsLOD (20.5% incl)
     "sub_000E9360",  # MC3 ModelGroup::Draw (12.7% incl)
+    # HUD indicator / sprite fixes (PRESS BACK overscan + upscale repeat-wrap border)
+    "sub_000D0AF0",  # hudIndicator::OnLayout
+    "sub_000D1010",  # hudIndicator::Draw
+    "sub_000C4C90",  # hudSprite::Draw(pos, size, color)
+    "sub_000C4A30",  # hudSprite::Draw(size, color)
 }
 
 # Timer/ISR/worker functions that hold the guest lock (not sampled on Core 0

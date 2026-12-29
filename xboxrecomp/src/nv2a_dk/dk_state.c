@@ -115,7 +115,7 @@ DkWrapMode dk_conv_wrap(uint32_t nv_wrap)
     case 2:  return DkWrapMode_MirroredRepeat;
     case 3:  return DkWrapMode_ClampToEdge;
     case 4:  return DkWrapMode_ClampToBorder;
-    case 5:  return DkWrapMode_Clamp;
+    case 5:  return DkWrapMode_ClampToEdge; /* match nv2a_gl.c wrap_mode(5) */
     default: return DkWrapMode_Repeat;
     }
 }

@@ -273,8 +273,28 @@
   - **Performance & hygiene**: Preserved `r10` 30 FPS performance (`r38` 720p racing `game:0=32%`, `tx(hf=0)`, `m=0`, zero `progcache_missing.bin`; `r40` 1080p `1920x1080`, `Core0 main frame: work=8.08–8.72 ms/f`, `tx(hf=0)`, `m=0`, zero `progcache_missing.bin`).
   - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r11-deko3d-visual-fixes\` (remember to copy BOTH `mcdub3remix-nx-eur.nro` AND updated `shaders/mc3dub.dkpk`!).
 
+### 2026-12-29 — `r12-deko3d-pressback-fix` (`PRESS BACK` HUD Stuck Edge & Thin Black Border)
+- **User report on `r11-deko3d-visual-fixes`** (Tokyo Cruise Switch video `media_1798550955559_19ffe546.mp4` + `35x112` left-edge crop `media_1798550955538_cf1d2abd.png`):
+  - The blue `PRESS BACK` UI indicator does not disappear completely after sliding out (its rounded blue/white edge stays permanently visible at `x = 0..7`), and a sharp 1 px thin dark vertical border line appears 13 px to its right (`x = 19`).
+- **Root causes diagnosed (RenderDoc `r46_rdc_pb_stuck\capture_01_frame3066.rdc`, event `7756` + lifted `hudIndicator`/`hudSprite` code)**:
+  1. **Stuck blue/white edge (`src/games/remix/recomp_fast_nx.c`: `sub_000D0AF0`, `sub_000D1010`; `tools/opt_gen_nx.py`)**:
+     - `ev=7756` (`128x64 BC1_UNORM` texture `hud_messageOn_%s_x`, `u_m = Identity`) had raw vertices `x = [-117.0 .. +11.0], y = [61.0 .. 125.0]` even after slide-out finished (`state == 0`, `m_Showing == 0`).
+     - Lifted `hudIndicator::OnLayout` (`sub_000D0AF0`) and `hudElement::OnLayout` (`sub_000DC230`) anchor via `sub_000B7080` against the 5% CRT safe-zone margin (`screen_w / 20 = 36` in `720x480`), putting `active_x = +76` (`x = [+12..+140]`, leaving an awkward gap on its unbordered flat left edge) and `inactive_x = -53` (`x = [-117..+11]`, leaving the right 11 px poking onto 0%-overscan LCD screens where a 2005 CRT bezel hid `x < 36`).
+     - Lifted `hudIndicator::Draw` (`sub_000D1010`) checked only `enabled (+0x28)` and never checked `m_Showing (+0xD0)` or `state (+0x54: 0=INACTIVE, 1=DELAY)`, redrawing the dismissed badge at `inactive_x` every frame forever.
+     - **Fix**: Wrapped `sub_000D0AF0` and `sub_000D1010` via `tools/opt_gen_nx.py` + `src/games/remix/recomp_fast_nx.c` (`MC3_HUD_INDICATOR_FIX=1`, set `0` to disable): shifts left-edge indicators flush with the left screen edge when active (`act_x 76 → 63`) and completely off-screen when inactive (`in_x -53 → -66`, right edge `<= -2`), and skips `hudIndicator::Draw` when `!enabled || !m_Showing || state <= 1` (covering both `0x00010000..0x07FFFFFF` and `0x80000000..0x87FFFFFF` Xbox heap ranges).
+  2. **Thin black vertical border line at `x = 19` (`src/games/remix/recomp_fast_nx.c`: `sub_000C4C90`, `sub_000C4A30`; `xboxrecomp/src/nv2a_dk/dk_state.c`)**:
+     - RenderDoc `PixelHistory(19, 133)` on `ev=7756` showed `sh = (0.068, 0.128, 0.159, 0.191)` (`19.1%` of `col 0` opaque blue `(90, 170, 214, 255)` blended with `80.9%` transparent `col 127` `(0, 0, 0, 0)`), which under `SrcAlpha/InvSrcAlpha` darkened the background by ~19% across the exact vertical height of the pill (`y = 6..57` in texture space).
+     - `hud_messageOn_*` lacks D3D clamp bits in its texture flags (`tex + 0xC`), so `sub_002D3130` bound `U=Repeat, V=Repeat` with `u1 = 1.000`. At native 1× Xbox resolution, pixel centers stop at `127.5/128` (zero wrap); at `scale > 1.0` (720p `1.5×`, 1080p `2.25×`), the rightmost pixel center crosses `127.5/128` (`127.69/128` at 720p) and bilinear-wraps into opaque `col 0`.
+     - **Fix**: Set `tex->flags |= 0x00010001u` (`bit0 = CLAMP_U`, `bit16 = CLAMP_V`) on non-tiled `[0..1]` `hudSprite` draws (`sub_000C4C90` / `sub_000C4A30`) and `hudIndicator`. Also updated `dk_conv_wrap(5)` in `dk_state.c` from `DkWrapMode_Clamp` to `DkWrapMode_ClampToEdge` to match `nv2a_gl.c:1846`.
+- **Verification (`r50_r12_tokyo_verify`, 720p handheld Tokyo Cruise, 115 frames)**:
+  - Log confirmed `[HUD] indicator 0x831E6080 layout fixed: in_x -53->-66 act_x 76->63 (sz=128)`.
+  - Open (`tokyo_091319ms..095876ms.png`): `PRESS BACK` sits flush at `gx = 0` (`x = [0..204]`), zero floating gap, and pixel diff vs dismissed at the quad right edge (`dx = +11..+19`) measured **`avg_dR = +0.00 (min=0, max=0)`** — zero thin black border line.
+  - Sliding out (`tokyo_096263ms.png`): slides smoothly off the left edge with **`avg_dR = +0.00 (min=0, max=0)`** at `dx = +11..+19`.
+  - Dismissed (`tokyo_096635ms..128395ms.png`): **`edge0_25 = 0`** (0 blue/white pixels, 0 dark border pixels), crisp Tokyo Cruise HUD/minimap/signs, crisp Rockstar Games boot logo (`boot_logo_021s.png`), `mc3dub.dkpk` unchanged (199 modules, `351.8 KiB`), zero `progcache_missing.bin`.
+  - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r12-deko3d-pressback-fix\`.
+
 ### Next Steps
-- Test `build\r11-deko3d-visual-fixes\` on real Nintendo Switch hardware (make sure to replace both `mcdub3remix-nx-eur.nro` and `shaders/mc3dub.dkpk`): verify Rockstar Games / Rockstar San Diego boot intros, `PARKING` / Hank's `HOTEL` signs, and Buy Vehicles car switching while keeping `r10`'s locked 30 FPS.
+- Test `build\r12-deko3d-pressback-fix\` on real Nintendo Switch hardware (if updating from `r10` or earlier, also copy `shaders/mc3dub.dkpk`; from `r11`, `mc3dub.dkpk` is unchanged): verify `PRESS BACK` slides in flush with the left edge, has zero thin black borders while open or sliding, and disappears completely on slide-out while keeping `r10`/`r11` locked-30 FPS and visual fixes.
 - Extended playthrough (career progression, Atlanta/Detroit/Tokyo, rain, garage customization) to capture any remaining `ProgRec`s via `progcache_missing.bin` into `mc3dub.dkpk`.
 - Complete remaining optional parity items (`hd_pack` background upload hook, `RECOMP_GL_UI_SCALE`, `RECOMP_GL_DUMP` / F12 frame dumps, and removing `MC3_VULKAN` from Switch build options once signed off).
 

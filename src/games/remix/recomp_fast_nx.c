@@ -17,6 +17,8 @@
 #define RECOMP_FAST_NX 1
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #if defined(__aarch64__)
@@ -2432,4 +2434,139 @@ FAST_HOT void sub_000E9360(void)
         mc3_mesh_draw_buckets(mesh, a0, a1, a3, (uint32_t)lod);
     }
     g_esp += 28u;
+}
+
+/* ── HUD Indicator & Sprite Fixes (PRESS BACK edge + thin border) ────
+ *
+ * Root-caused via RenderDoc (ev=7756, 128x64 BC1_UNORM) and lifted code:
+ * 1. hudIndicator::Draw (0x000D1010) checks only enabled (+0x28) and omits
+ *    m_Showing (+0xD0) / state (+0x54: 0=INACTIVE, 1=DELAY), drawing the
+ *    dismissed PRESS BACK badge at inactive_x every frame. Its layout
+ *    (0x000D0AF0) anchors to the 5% CRT safe zone (screen_w/20 = 36 in
+ *    720x480), leaving active_x at [+11..+139] (floating gap on flat left
+ *    edge) and inactive_x at [-117..+11] (right 11 px poking on-screen on
+ *    0%-overscan LCD displays). Shift left-edge indicators flush at x=-1 when
+ *    active and fully off-screen (right <= -2) when inactive, and skip Draw
+ *    when !m_Showing or state <= 1.
+ * 2. hud_messageOn_* lacks the D3DTADDRESS_CLAMP asset flag bits, so
+ *    sub_002D3130 binds it as Repeat. Its col 0 is opaque blue while col 127
+ *    is transparent and u1=1.000; at scale > 1 (720p/1080p), the rightmost
+ *    pixel center crosses 127.5/128 and wraps ~19% of col 0 into col 127,
+ *    producing a 1 px dark vertical line 13 px right of the badge. Set
+ *    CLAMP_U | CLAMP_V (0x00010001u) on non-tiled [0..1] hudSprite textures.
+ * Set MC3_HUD_INDICATOR_FIX=0 to disable.
+ */
+extern void sub_000D0AF0_orig(void);
+extern void sub_000D1010_orig(void);
+extern void sub_000C4C90_orig(void);
+extern void sub_000C4A30_orig(void);
+
+static int hud_indicator_fix_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("MC3_HUD_INDICATOR_FIX");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static int hud_ram_ok(uint32_t va)
+{
+    return (va >= 0x00010000u && va < 0x08000000u)
+        || (va >= 0x80000000u && va < 0x88000000u);
+}
+
+static void hud_sprite_clamp_tex(uint32_t sprite)
+{
+    if (!hud_ram_ok(sprite))
+        return;
+    float u0 = MEMF(sprite + 0x24u);
+    float v0 = MEMF(sprite + 0x28u);
+    float u1 = MEMF(sprite + 0x2Cu);
+    float v1 = MEMF(sprite + 0x30u);
+    if (u0 >= 0.0f && u0 <= 1.0f && u1 >= 0.0f && u1 <= 1.0f &&
+        v0 >= 0.0f && v0 <= 1.0f && v1 >= 0.0f && v1 <= 1.0f) {
+        uint32_t tex = MEM32(sprite + 0x3Cu);
+        if (hud_ram_ok(tex))
+            MEM32(tex + 0x0Cu) |= 0x00010001u; /* bit0=CLAMP_U, bit16=CLAMP_V */
+    }
+}
+
+static void hud_indicator_fix_layout(uint32_t self)
+{
+    static int s_logged = 0;
+    if (!hud_ram_ok(self))
+        return;
+    int32_t in_x  = (int32_t)MEM32(self + 0x10u);
+    int32_t act_x = (int32_t)MEM32(self + 0x58u);
+    int32_t sz_x  = (int32_t)MEM32(self + 0x4Cu);
+    int32_t asz_x = (int32_t)MEM32(self + 0x68u);
+    float sp_off_x = MEMF(self + 0x90u + 0x04u);
+    float sp_scl_x = MEMF(self + 0x90u + 0x0Cu);
+    if (sz_x > 0 && asz_x > 0 && sp_scl_x > 0.0f) {
+        float half_w   = (float)sz_x  * sp_scl_x * 0.5f;
+        float ahalf_w  = (float)asz_x * sp_scl_x * 0.5f;
+        float in_right = (float)in_x  + sp_off_x + half_w;
+        float act_left = (float)act_x + sp_off_x - ahalf_w;
+
+        /* Left-edge indicator protruding past x=0 due to CRT safe-zone anchor. */
+        if (in_x < 0 && act_x > in_x && in_right > 0.0f && in_right < 32.0f) {
+            int32_t shift_in = (int32_t)ceilf(in_right) + 2;
+            int32_t new_in = in_x - shift_in;
+            int32_t new_act = act_x;
+            MEM32(self + 0x10u) = (uint32_t)new_in;
+            if (act_left > 0.0f && act_left < 32.0f) {
+                int32_t shift_act = (int32_t)ceilf(act_left) + 1;
+                new_act = act_x - shift_act;
+                MEM32(self + 0x58u) = (uint32_t)new_act;
+            }
+            if (!s_logged) {
+                s_logged = 1;
+                printf("  [HUD] indicator 0x%08X layout fixed: in_x %d->%d act_x %d->%d (sz=%d)\n",
+                       self, in_x, new_in, act_x, new_act, sz_x);
+            }
+        }
+    }
+    hud_sprite_clamp_tex(self + 0x90u);
+    {
+        uint32_t tex = MEM32(self + 0x34u);
+        if (hud_ram_ok(tex))
+            MEM32(tex + 0x0Cu) |= 0x00010001u;
+    }
+}
+
+void sub_000D0AF0(void)
+{
+    uint32_t self = g_ecx;
+    sub_000D0AF0_orig();
+    if (hud_indicator_fix_on())
+        hud_indicator_fix_layout(self);
+}
+
+void sub_000D1010(void)
+{
+    uint32_t self = g_ecx;
+    if (hud_indicator_fix_on() && hud_ram_ok(self)) {
+        if (!MEM8(self + 0x28u) || !MEM8(self + 0xD0u) || MEM32(self + 0x54u) <= 1u) {
+            g_esp += 4u;
+            return;
+        }
+        hud_indicator_fix_layout(self);
+    }
+    sub_000D1010_orig();
+}
+
+void sub_000C4C90(void)
+{
+    if (hud_indicator_fix_on())
+        hud_sprite_clamp_tex(g_ecx);
+    sub_000C4C90_orig();
+}
+
+void sub_000C4A30(void)
+{
+    if (hud_indicator_fix_on())
+        hud_sprite_clamp_tex(g_ecx);
+    sub_000C4A30_orig();
 }
