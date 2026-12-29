@@ -53,7 +53,7 @@ Features:
 ## Credits and license
 
 - Rockstar San Diego / Rockstar Games — for *Midnight Club 3: DUB Edition Remix*.
-- **[mcdub3-nx](https://github.com/laureladastra/mcdub3-nx)** by **Laure Ladastra** — the original *Midnight Club 3: DUB Edition (Remix)* static recompilation port, with **[mc3remix-nx](https://github.com/EN07Z/mc3remix-nx)** by **[EN07Z](https://github.com/EN07Z)** (native Deko3D renderer, Core 0 AArch64/NEON optimizations, SaltyNX support, and RenderDoc visual fixes).
+- **[mcdub3-nx](https://github.com/laureladastra/mcdub3-nx)** by **Laure Ladastra** — the original *Midnight Club 3: DUB Edition (Remix)* static recompilation port
 - **[xboxrecomp](https://github.com/sp00nznet/xboxrecomp)** by sp00nznet — the original Xbox static recompilation toolkit.
 - **[nfsu2-sw](https://github.com/antoxa2584x/nfsu2-sw)** by antoxa2584x — Switch layer inspiration.
 - **[SaltyNX](https://github.com/MasaGratoR/SaltyNX)** by MasaGratoR and **[nfsmw-nx](https://github.com/StevensND/nfsmw-nx)** by StevensND — overlay compatibility template.
