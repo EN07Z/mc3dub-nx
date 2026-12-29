@@ -2,7 +2,7 @@
 
 <h1 align=center>Midnight Club 3: DUB Edition Remix: Nintendo Switch port</h1>
 
-<p align=center><b>mc3remix-nx</b> · <a href="https://github.com/EN07Z/mc3remix-nx/releases">releases</a> · native Deko3D Switch port</p>
+<p align=center><b>mc3remix-nx 1.0.0</b> · <a href="https://en07z.github.io/mc3remix-nx-installer/">web installer</a> · <a href="https://github.com/EN07Z/mc3remix-nx-installer">installer source</a></p>
 
 An unofficial native port of the original Xbox game **Midnight Club 3: DUB Edition Remix** (Rockstar San Diego / Rockstar Games, 2006), made by static recompilation with [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) and drawn by a native [deko3d](https://github.com/devkitPro/deko3d) renderer on Nintendo Switch (no Mesa, EGL, OpenGL, or Vulkan). No emulator.
 
@@ -10,21 +10,10 @@ This repository contains no game files. You need your own copy of the original X
 
 ## Playing it on the Switch
 
-1. Download the release package (`mc3remix-nx-eur.nro` and `shaders/mc3dub.dkpk`) from [releases](https://github.com/EN07Z/mc3remix-nx/releases).
-2. Create the game folder on your SD card and copy your extracted original Xbox disc files into `game-eur/` (or `game/`):
-
-```text
-SD card (sdmc:)
-└── switch/
-    └── mc3remix-nx/
-        ├── mc3remix-nx-eur.nro
-        ├── shaders/
-        │   └── mc3dub.dkpk
-        ├── mcdub3remix_env.txt   (optional)
-        └── game-eur/             (your extracted Xbox disc)
-```
-
-3. Launch `mc3remix-nx-eur.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or create a forwarder in **Sphaira** pointing to `sdmc:/switch/mc3remix-nx/mc3remix-nx-eur.nro`.
+1. Open the web installer: **https://en07z.github.io/mc3remix-nx-installer/**
+2. Choose your original Xbox disc (`.iso` / `.xiso` image or extracted folder with `default.xbe`, `assets_x.dat`, `banks.dat`, and `video/`), then press **Create mc3remix-nx.zip**. Everything runs in your browser; your game files stay on your computer.
+3. Extract `mc3remix-nx.zip` to the root of your SD card (it creates `switch/mc3remix-nx/` with `mc3remix-nx-eur.nro`, `shaders/mc3dub.dkpk`, `mcdub3remix_env.txt`, and your game files).
+4. Launch `mc3remix-nx-eur.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or create a forwarder in **Sphaira** pointing to `sdmc:/switch/mc3remix-nx/mc3remix-nx-eur.nro`.
 
 **Updating from an earlier build:**
 - **Folder rename (`r13`+):** the Switch folder is now `sdmc:/switch/mc3remix-nx/` (previously `mcdub3remix-nx/`). Rename your existing folder to keep `game-eur/`, `save/`, and `mcdub3remix_env.txt`.

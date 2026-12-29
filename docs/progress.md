@@ -304,6 +304,11 @@
 - Renamed Switch game folder from `mcdub3remix-nx` to `mc3remix-nx` (`CMakeLists.txt`, `config/remix/app.env`, `config/remix/game.env`, `switch/build.sh`, `src/mc3_func_prof.c`, `nv2a_dk.c`, `README.md`, `CONTRIBUTING.md`, `tools/save_sync.py`, `tools/dk_shaders.py`, `.github/workflows/switch-release.yml`). `MC3_APP` stays `mcdub3remix` so `mcdub3remix_env.txt` and `mcdub3remix_log.txt` remain compatible.
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
+
+### 2026-12-30 — `r14-deko3d-v1.0.0` (Version `1.0.0` & Web Installer)
+- Bumped `.nro` version from `0.0.1` to `1.0.0` (`CMakeLists.txt`: `MC3_VERSION`, `MC3_SWITCH_VERSION`; `config/remix/app.env`: `APP_VERSION="1.0.0"`), rebuilt `mc3remix-nx-eur.nro` (verified NACP Title `"Midnight Club 3: DUB Edition Remix"`, Author `"Laure Ladastra, EN07Z"`, Version `"1.0.0"`, `57,111 B` icon), and staged `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r14-deko3d-v1.0.0\`.
+- Created standalone browser web installer repository `EN07Z/mc3remix-nx-installer` (following `juiced2-nx-installer` and `itc-nx-installer`, GPL-3.0) with XDVDFS ISO/folder reading, exact `XBEH` + 64-bit FNV-1a EUR/USA edition validation, precompiled `shaders/mc3dub.dkpk` bundling, and streamed ZIP64 downloads via Service Worker (`test/verify_installer.mjs` passed against real extracted EUR disc).
+- Updated `README.md` with live GitHub Pages web installer links (`https://en07z.github.io/mc3remix-nx-installer/`).
 - Extended playthrough (career progression, Atlanta/Detroit/Tokyo, rain, garage customization) to capture any remaining `ProgRec`s via `progcache_missing.bin` into `mc3dub.dkpk`.
 - Complete remaining optional parity items (`hd_pack` background upload hook, `RECOMP_GL_UI_SCALE`, `RECOMP_GL_DUMP` / F12 frame dumps, and removing `MC3_VULKAN` from Switch build options once signed off).
 
