@@ -661,6 +661,18 @@ static void fix_case(char *path, size_t base_len)
                     break;
                 }
             }
+            if (!de && !end) {
+                size_t plen = strlen(p);
+                rewinddir(d);
+                while ((de = readdir(d)) != NULL) {
+                    size_t dlen = strlen(de->d_name);
+                    if (dlen == plen + 5 && strncasecmp(de->d_name, p, plen) == 0
+                            && strcasecmp(de->d_name + plen, ".lz4b") == 0) {
+                        memcpy(p, de->d_name, plen);
+                        break;
+                    }
+                }
+            }
             closedir(d);
             if (!de) {
                 if (end)

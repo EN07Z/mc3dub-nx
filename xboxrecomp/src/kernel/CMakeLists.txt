@@ -29,6 +29,40 @@ set(KERNEL_SOURCES
     xbe_variant.c
 )
 
+if(NOT WIN32)
+    # Transparent .lz4b block-compressed reader (LZ4 1.10.0 + ZXC 0.15.0)
+    list(APPEND KERNEL_SOURCES lz4_blocks.c)
+    add_library(xbox_lz4b_codecs STATIC
+        thirdparty/lz4/lz4.c
+        thirdparty/zxc/src/lib/zxc_common.c
+        thirdparty/zxc/src/lib/zxc_pivco_tables.c
+        thirdparty/zxc/src/lib/zxc_dict.c
+        thirdparty/zxc/src/lib/zxc_dispatch.c
+        thirdparty/zxc/src/lib/zxc_pstream.c
+        thirdparty/zxc/src/lib/zxc_seekable.c
+        thirdparty/zxc/src/lib/zxc_compress.c
+        thirdparty/zxc/src/lib/zxc_decompress.c
+        thirdparty/zxc/src/lib/zxc_huffman.c
+    )
+    target_include_directories(xbox_lz4b_codecs PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/lz4
+        ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zxc/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zxc/src/lib
+        ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zxc/src/lib/vendors
+    )
+    target_compile_definitions(xbox_lz4b_codecs PRIVATE
+        ZXC_STATIC_DEFINE
+        ZXC_DISABLE_SIMD
+        ZXC_FUNCTION_SUFFIX=_default
+    )
+    if(NINTENDO_SWITCH)
+        # devkitA64 newlib provides memalign(), not posix_memalign().
+        target_compile_options(xbox_lz4b_codecs PRIVATE
+            -include "${CMAKE_CURRENT_SOURCE_DIR}/zxc_nx_compat.h")
+    endif()
+    target_compile_options(xbox_lz4b_codecs PRIVATE -w -O3)
+endif()
+
 if(WIN32)
     # Every host thread's native stack in a watchdog snapshot (no gdb there).
     list(APPEND KERNEL_SOURCES ../platform/win32_stacks.c)
@@ -43,6 +77,9 @@ add_library(xbox_devbus STATIC xbox_devbus.c)
 target_include_directories(xbox_devbus PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xbox_devbus PUBLIC platform)
 target_link_libraries(xbox_kernel PUBLIC xbox_devbus)
+if(NOT WIN32)
+    target_link_libraries(xbox_kernel PRIVATE xbox_lz4b_codecs)
+endif()
 
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via
 # CMAKE_SOURCE_DIR, which is the consuming project's root under add_subdirectory().

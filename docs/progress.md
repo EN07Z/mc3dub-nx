@@ -305,6 +305,12 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r15-deko3d-lz4b` (Optional `.lz4b` Game File Compression)
+- Added transparent `.lz4b` block-compressed reader (`xboxrecomp/src/kernel/lz4_blocks.{h,c}`, `zxc_nx_compat.h`, and vendored LZ4 1.10.0 BSD 2-Clause + ZXC 0.15.0 BSD 3-Clause sources under `xboxrecomp/src/kernel/thirdparty/`), matching `rr6-nx` / `rr6-nx-installer` (`RXLZ4BLK` v1 LZ4 / v2 ZXC, `RXLZ4END` footer).
+- Hooked `.lz4b` transparently into `kernel_file.c` POSIX backend (`NtCreateFile`, `NtReadFile`, `NtClose`, `NtQueryInformationFile`, `NtSetInformationFile`, `NtQueryFullAttributesFile`, `NtQueryDirectoryFile`) and `kernel_path.c` (`fix_case()`). Uncompressed siblings always win when present.
+- Rebuilt `mc3remix-nx-eur.nro` (`33,464,143` B, +88 KB, SHA-256 `0c69cccba32a945d123fd29e23e80ea48840b263fbb3da5d27c01e08cd43c2e1`), staged `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r15-deko3d-lz4b\`, updated `mc3remix-nx-installer/release/` and Ryujinx SD folder.
+- Added multi-worker **Compress game files (`.lz4b`)** option (on by default) to `mc3remix-nx-installer` (`lib/lz4b.js`, `pack_worker.js`, `wasm/lz4.*`, `wasm/zxc.*`, `index.html`, `app.js`, `NOTICES.md`, `README.md`), benchmarked on `game-remix-eur` (saves ~1.3 GB).
+
 ### 2026-12-30 — `r14-deko3d-v1.0.0` (Version `1.0.0` & Web Installer)
 - Bumped `.nro` version from `0.0.1` to `1.0.0` (`CMakeLists.txt`: `MC3_VERSION`, `MC3_SWITCH_VERSION`; `config/remix/app.env`: `APP_VERSION="1.0.0"`), rebuilt `mc3remix-nx-eur.nro` (verified NACP Title `"Midnight Club 3: DUB Edition Remix"`, Author `"Laure Ladastra, EN07Z"`, Version `"1.0.0"`, `57,111 B` icon), and staged `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r14-deko3d-v1.0.0\`.
 - Created standalone browser web installer repository `EN07Z/mc3remix-nx-installer` (following `juiced2-nx-installer` and `itc-nx-installer`, GPL-3.0) with XDVDFS ISO/folder reading, exact `XBEH` + 64-bit FNV-1a EUR/USA edition validation, precompiled `shaders/mc3dub.dkpk` bundling, and streamed ZIP64 downloads via Service Worker (`test/verify_installer.mjs` passed against real extracted EUR disc).

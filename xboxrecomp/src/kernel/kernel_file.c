@@ -28,6 +28,7 @@
 #include <sys/statvfs.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include "lz4_blocks.h"
 #endif
 
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
@@ -861,6 +862,73 @@ static ssize_t host_write(int fd, const void *buf, size_t len)
 #define host_write write
 #endif
 
+/* ── Transparent .lz4b handle table (POSIX / Switch) ─────────────────────
+ * Read-only opens that miss `host_path` fall back to `<host_path>.lz4b`.
+ * Uncompressed files always take precedence when both exist. */
+#define MAX_LZ4B_HANDLES 128
+static struct { HANDLE h; Lz4bFile *f; } s_lz4b_handles[MAX_LZ4B_HANDLES];
+static pthread_mutex_t s_lz4b_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void lz4b_table_attach(HANDLE h, Lz4bFile *f)
+{
+    if (!h || !f) return;
+    pthread_mutex_lock(&s_lz4b_lock);
+    for (int i = 0; i < MAX_LZ4B_HANDLES; i++) {
+        if (!s_lz4b_handles[i].h) {
+            s_lz4b_handles[i].h = h;
+            s_lz4b_handles[i].f = f;
+            pthread_mutex_unlock(&s_lz4b_lock);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&s_lz4b_lock);
+    /* Table full: caller must avoid leaking (should never hit 128 concurrent .lz4b). */
+    fprintf(stderr, "  [FILE] lz4b handle table full (%d)\n", MAX_LZ4B_HANDLES);
+    lz4b_close(f);
+}
+
+static Lz4bFile *lz4b_table_lookup(HANDLE h)
+{
+    Lz4bFile *f = NULL;
+    if (!h || h == INVALID_HANDLE_VALUE) return NULL;
+    pthread_mutex_lock(&s_lz4b_lock);
+    for (int i = 0; i < MAX_LZ4B_HANDLES; i++) {
+        if (s_lz4b_handles[i].h == h) {
+            f = s_lz4b_handles[i].f;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s_lz4b_lock);
+    return f;
+}
+
+static Lz4bFile *lz4b_table_detach(HANDLE h)
+{
+    Lz4bFile *f = NULL;
+    if (!h || h == INVALID_HANDLE_VALUE) return NULL;
+    pthread_mutex_lock(&s_lz4b_lock);
+    for (int i = 0; i < MAX_LZ4B_HANDLES; i++) {
+        if (s_lz4b_handles[i].h == h) {
+            f = s_lz4b_handles[i].f;
+            s_lz4b_handles[i].h = NULL;
+            s_lz4b_handles[i].f = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s_lz4b_lock);
+    return f;
+}
+
+static int lz4b_is_readonly_open(ACCESS_MASK access, ULONG disp)
+{
+    if (disp != XBOX_FILE_OPEN && disp != XBOX_FILE_OPEN_IF)
+        return 0;
+    if (access & (XBOX_FILE_WRITE_DATA | XBOX_FILE_APPEND_DATA |
+                  XBOX_GENERIC_WRITE | XBOX_GENERIC_ALL))
+        return 0;
+    return 1;
+}
+
 /* fstat, or stat of the handle's path for a directory handle. */
 static int handle_stat(HANDLE h, int fd, struct stat *st)
 {
@@ -920,6 +988,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     int fd;
+    Lz4bFile *lzf = NULL;
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             mkdir(host_path, 0755);   /* EEXIST is fine */
@@ -942,6 +1011,28 @@ NTSTATUS __stdcall xbox_NtCreateFile(
 #endif
     } else {
         fd = open(host_path, posix_open_flags(DesiredAccess, CreateDisposition), 0644);
+        if (fd < 0 && errno == ENOENT && lz4b_is_readonly_open(DesiredAccess, CreateDisposition)) {
+            char lz_path[MAX_PATH + 8];
+            int n = snprintf(lz_path, sizeof(lz_path), "%s%s", host_path, LZ4B_SUFFIX);
+            if (n > 0 && (size_t)n < sizeof(lz_path)) {
+                int lfd = open(lz_path, O_RDONLY);
+                if (lfd >= 0) {
+                    struct stat lst;
+                    if (fstat(lfd, &lst) == 0 && S_ISREG(lst.st_mode))
+                        lzf = lz4b_open_fd(lfd, (uint64_t)lst.st_size, host_read);
+                    if (lzf) {
+                        fd = lfd;
+                        XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: opened %s (raw %llu B)",
+                                   lz_path, (unsigned long long)lz4b_raw_size(lzf));
+                    } else {
+                        close(lfd);
+                        errno = ENOENT;
+                    }
+                } else {
+                    errno = ENOENT;
+                }
+            }
+        }
     }
 
     if (fd < 0 && fd != XBOX_DIR_FD) {
@@ -955,6 +1046,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
+    if (lzf)
+        lz4b_table_attach(*FileHandle, lzf);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1013,14 +1106,21 @@ NTSTATUS __stdcall xbox_NtReadFile(
     }
 
     int64_t pos = -1;
-    if (ByteOffset && ByteOffset->QuadPart >= 0) {
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
-        pos = ByteOffset->QuadPart;
-    } else if (xbox_file_read_hook) {
-        pos = (int64_t)lseek(fd, 0, SEEK_CUR);
+    Lz4bFile *lzf = lz4b_table_lookup(FileHandle);
+    ssize_t n;
+    if (lzf) {
+        int64_t req_pos = (ByteOffset && ByteOffset->QuadPart >= 0) ? ByteOffset->QuadPart : -1;
+        pos = req_pos >= 0 ? req_pos : lz4b_tell(lzf);
+        n = lz4b_read(lzf, Buffer, Length, req_pos);
+    } else {
+        if (ByteOffset && ByteOffset->QuadPart >= 0) {
+            lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+            pos = ByteOffset->QuadPart;
+        } else if (xbox_file_read_hook) {
+            pos = (int64_t)lseek(fd, 0, SEEK_CUR);
+        }
+        n = host_read(fd, Buffer, Length);
     }
-
-    ssize_t n = host_read(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1151,6 +1251,8 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
         int pending = pending_delete_take(Handle, del);
+        Lz4bFile *lzf = lz4b_table_detach(Handle);
+        if (lzf) lz4b_close(lzf);
         xbox_dir_forget(Handle);
         CloseHandle(Handle);
         if (pending && unlink(del) != 0 && rmdir(del) != 0)
@@ -1183,10 +1285,13 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
     if (fd < 0 && fd != XBOX_DIR_FD)
         return STATUS_INVALID_HANDLE;
 
+    Lz4bFile *lzf = lz4b_table_lookup(FileHandle);
     struct stat st;
     if (FileInformationClass != XboxFilePositionInformation) {
         if (handle_stat(FileHandle, fd, &st) != 0)
             return STATUS_UNSUCCESSFUL;
+        if (lzf)
+            st.st_size = (off_t)lz4b_raw_size(lzf);
     }
 
     switch (FileInformationClass) {
@@ -1214,7 +1319,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         }
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            off_t pos = lseek(fd, 0, SEEK_CUR);
+            off_t pos = lzf ? (off_t)lz4b_tell(lzf) : lseek(fd, 0, SEEK_CUR);
             if (pos < 0) return STATUS_UNSUCCESSFUL;
             info->CurrentByteOffset.QuadPart = pos;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1269,8 +1374,13 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
+            Lz4bFile *lzf = lz4b_table_lookup(FileHandle);
+            if (lzf) {
+                if (lz4b_seek(lzf, info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
+                    return STATUS_UNSUCCESSFUL;
+            } else if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0) {
                 return STATUS_UNSUCCESSFUL;
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1364,8 +1474,17 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
         return STATUS_INVALID_PARAMETER;
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
-    if (stat(host_path, &st) != 0)
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (stat(host_path, &st) != 0) {
+        char lz_path[MAX_PATH + 8];
+        uint64_t raw_size = 0;
+        int n = snprintf(lz_path, sizeof(lz_path), "%s%s", host_path, LZ4B_SUFFIX);
+        if (n > 0 && (size_t)n < sizeof(lz_path) &&
+            stat(lz_path, &st) == 0 && lz4b_peek_raw_size(lz_path, &raw_size)) {
+            st.st_size = (off_t)raw_size;
+        } else {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
 
     unix_to_filetime(st.st_ctime, 0, &FileInformation->CreationTime);
     unix_to_filetime(st.st_atime, 0, &FileInformation->LastAccessTime);
@@ -1468,6 +1587,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     struct dirent* de;
     const char* dpath = w32_handle_path(FileHandle);
     struct stat st;
+    char disp_name[MAX_PATH];
+    int is_lz4b = 0;
     for (;;) {
         de = readdir(ctx->dir);
         if (!de) {
@@ -1480,7 +1601,23 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
-        if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
+        is_lz4b = lz4b_has_suffix(de->d_name);
+        if (is_lz4b) {
+            size_t base_len = strlen(de->d_name) - 5;
+            if (base_len == 0 || base_len >= sizeof(disp_name))
+                continue;
+            memcpy(disp_name, de->d_name, base_len);
+            disp_name[base_len] = '\0';
+            /* Hide the .lz4b duplicate when an uncompressed sibling exists. */
+            char sib[MAX_PATH * 2];
+            struct stat sst;
+            snprintf(sib, sizeof(sib), "%s/%s", dpath ? dpath : ".", disp_name);
+            if (stat(sib, &sst) == 0)
+                continue;
+        } else {
+            snprintf(disp_name, sizeof(disp_name), "%s", de->d_name);
+        }
+        if (fnmatch(ctx->pattern, disp_name, FNM_CASEFOLD) == 0)
             break;
     }
 
@@ -1488,12 +1625,17 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     snprintf(full, sizeof(full), "%s/%s", dpath ? dpath : ".", de->d_name);
     if (stat(full, &st) != 0)
         memset(&st, 0, sizeof(st));
+    else if (is_lz4b) {
+        uint64_t raw_size = 0;
+        if (lz4b_peek_raw_size(full, &raw_size))
+            st.st_size = (off_t)raw_size;
+    }
     LeaveCriticalSection(&s_dir_cs);
 
     PXBOX_FILE_DIRECTORY_INFORMATION entry = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
     memset(entry, 0, Length);
 
-    int name_len = (int)strlen(de->d_name);
+    int name_len = (int)strlen(disp_name);
     entry->NextEntryOffset = 0;
     entry->FileIndex = 0;
     unix_to_filetime(st.st_ctime, 0, &entry->CreationTime);
@@ -1507,7 +1649,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
 
     ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
     if (name_len > 0 && (header_size + (ULONG)name_len) <= Length)
-        memcpy(entry->FileName, de->d_name, name_len);
+        memcpy(entry->FileName, disp_name, name_len);
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = header_size + name_len;
     return STATUS_SUCCESS;
