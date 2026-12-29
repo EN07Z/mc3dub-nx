@@ -16,10 +16,10 @@ This repository contains no game files. You need your own copy of the original X
 4. Launch `mc3remix-nx.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or create a forwarder in **Sphaira** pointing to `sdmc:/switch/mc3remix-nx/mc3remix-nx.nro`.
 
 **Updating from an earlier build:**
-- **Universal NRO (`r16`+):** `mc3remix-nx.nro` auto-detects both PAL Europe (`game-eur/`) and NTSC-U USA (`game-usa/` or `game/`) discs and selects the USA branch variant (`0x001525FC`) at runtime; delete any older `mc3remix-nx-eur.nro` so hbmenu doesn't list two entries.
-- **Folder rename (`r13`+):** the Switch folder is now `sdmc:/switch/mc3remix-nx/` (previously `mcdub3remix-nx/`). Rename your existing folder to keep `game-eur/` / `game-usa/`, `save/`, and `mcdub3remix_env.txt`.
+- **Universal NRO (`r16`+):** `mc3remix-nx.nro` runs both PAL Europe and NTSC-U USA discs from `game/` (and selects the USA branch variant `0x001525FC` at runtime; older `game-eur/` / `game-usa/` folders are still detected). Delete any older `mc3remix-nx-eur.nro` so hbmenu doesn't list two entries.
+- **Folder rename (`r13`+ / `r16`+):** the Switch folder is `sdmc:/switch/mc3remix-nx/` (previously `mcdub3remix-nx/`), and the disc folder is now `game/` (previously `game-eur/`). Rename your existing folders to keep your saves and `mcdub3remix_env.txt`.
 - **Shader pack:** `shaders/mc3dub.dkpk` must sit next to the NRO (`199` precompiled Maxwell DKSH modules, `351.8 KiB`). Replace it whenever a release notes an updated pack (`r11`+).
-- **Saves:** Xbox profiles live in `UDATA/54540079/` inside `game-eur/`, `game-usa/`, or `game/`. Original Xbox saves (`.gsx` / `.mc3`) can be imported with `make import-save` and synced over FTP with `make save-sync-down` / `make save-sync-up` (PS2 saves are not compatible).
+- **Saves:** Xbox profiles live in `UDATA/54540079/` inside `game/`. Original Xbox saves (`.gsx` / `.mc3`) can be imported with `make import-save` and synced over FTP with `make save-sync-down` / `make save-sync-up` (PS2 saves are not compatible).
 
 Features:
 

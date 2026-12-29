@@ -131,9 +131,13 @@ if [ "${NO_GAME:-0}" != "1" ]; then
     # (each NRO looks in its own first), one from game/ to game/. The
     # Remix has its own SD folder, so its game-remix[-<edition>]/ goes to
     # game[-<edition>]/ in there.
-    SD_GAME="${MC3_GAME_DIR##*/}"
-    SD_GAME="game${SD_GAME#"$MC3_DISC_PREFIX"}"
-    case "$SD_GAME" in game|game-*) ;; *) SD_GAME=game ;; esac
+    if [ "$EDITION" = "universal" ] || [ "$EDITION" = "all" ]; then
+        SD_GAME=game
+    else
+        SD_GAME="${MC3_GAME_DIR##*/}"
+        SD_GAME="game${SD_GAME#"$MC3_DISC_PREFIX"}"
+        case "$SD_GAME" in game|game-*) ;; *) SD_GAME=game ;; esac
+    fi
     rsync -a --size-only --link-dest="$MC3_GAME_DIR/" \
         "$MC3_GAME_DIR/" "$DEST/$SD_GAME/" --exclude '*_analysis.json'
 fi
