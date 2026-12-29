@@ -2570,3 +2570,88 @@ void sub_000C4A30(void)
         hud_sprite_clamp_tex(g_ecx);
     sub_000C4A30_orig();
 }
+
+/* ── Switch Default Driving Controls: Flip A<->B and X<->Y ───────────
+ *
+ * With RECOMP_PAD_LAYOUT=label (the Switch default, so menus match Nintendo's
+ * A=Accept / B=Back prompts), Xbox driving presets land on Switch's opposite
+ * face-button positions (Handbrake on right A instead of bottom B, Nitro on
+ * top X instead of left Y). Flip dev==6 face buttons (0x40<->0x20 [A<->B],
+ * 0x80<->0x10 [X<->Y]) in loaded driving presets (slots 0..26, 35..39), while
+ * preserving POPUP_* slots (27..34) so in-game popups keep A=Select / B=Back.
+ * Auto-disabled when RECOMP_PAD_LAYOUT=position; set MC3_DRIVE_FLIP_FACE=0 to
+ * restore stock Xbox button labels for driving.
+ */
+extern void sub_00269720_orig(void);
+extern void sub_00276940_orig(void);
+
+static int drive_flip_face_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("MC3_DRIVE_FLIP_FACE");
+        if (e && *e) {
+            on = (e[0] != '0');
+        } else {
+            const char *lay = getenv("RECOMP_PAD_LAYOUT");
+            on = !(lay && strcmp(lay, "position") == 0);
+        }
+    }
+    return on;
+}
+
+static uint32_t flip_pad_face_code(uint32_t code)
+{
+    switch (code) {
+        case 0x0040u: return 0x0020u; /* A (XButton) <-> B (Circle)   */
+        case 0x0020u: return 0x0040u;
+        case 0x0080u: return 0x0010u; /* X (Square)  <-> Y (Triangle) */
+        case 0x0010u: return 0x0080u;
+        default:      return code;
+    }
+}
+
+static void flip_drive_map(uint32_t map_va)
+{
+    if (!hud_ram_ok(map_va))
+        return;
+    for (uint32_t s = 0; s < 40u; s++) {
+        if (s >= 27u && s <= 34u)
+            continue; /* keep POPUP_* (POPUP_SELECT=33, POPUP_BACK=34) on A/B */
+        uint32_t dev  = MEM32(map_va + s * 8u);
+        uint32_t code = MEM32(map_va + s * 8u + 4u);
+        if (dev == 6u) {
+            uint32_t nc = flip_pad_face_code(code);
+            if (nc != code)
+                MEM32(map_va + s * 8u + 4u) = nc;
+        }
+    }
+}
+
+void sub_00269720(void)
+{
+    uint32_t self = g_ecx;
+    sub_00269720_orig();
+    if (!drive_flip_face_on() || !hud_ram_ok(self))
+        return;
+    uint32_t arr = MEM32(self + 4u);
+    int32_t  cnt = (int32_t)MEM32(self + 8u);
+    if (!hud_ram_ok(arr) || cnt <= 0 || cnt > 32)
+        return;
+    for (int32_t i = 0; i < cnt; i++)
+        flip_drive_map(arr + (uint32_t)i * 0x14Cu);
+    printf("  [CTRL] flipped driving A<->B, X<->Y across %d presets (preset0: HB=0x%X WX=0x%X NITRO=0x%X LB=0x%X)\n",
+           cnt,
+           MEM32(arr + 7u * 8u + 4u),
+           MEM32(arr + 8u * 8u + 4u),
+           MEM32(arr + 9u * 8u + 4u),
+           MEM32(arr + 10u * 8u + 4u));
+}
+
+void sub_00276940(void)
+{
+    uint32_t self = g_ecx;
+    sub_00276940_orig();
+    if (drive_flip_face_on())
+        flip_drive_map(self);
+}

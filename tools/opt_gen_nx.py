@@ -90,6 +90,9 @@ NATIVE_OVERRIDES = {
     "sub_000D1010",  # hudIndicator::Draw
     "sub_000C4C90",  # hudSprite::Draw(pos, size, color)
     "sub_000C4A30",  # hudSprite::Draw(size, color)
+    # Switch driving control default face-button flip (A<->B, X<->Y; menus keep A=Accept/B=Back)
+    "sub_00269720",  # ControllerMaps::Load (tune/controller.maps presets)
+    "sub_00276940",  # ControllerMap::SetDefault (fallback default map)
 }
 
 # Timer/ISR/worker functions that hold the guest lock (not sampled on Core 0

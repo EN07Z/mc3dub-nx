@@ -305,6 +305,11 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r18-deko3d-ctrl-flip` (Default Driving Face-Button Flip `A↔B`, `X↔Y`)
+- Wrapped `sub_00269720` (`ControllerMaps::Load`) and `sub_00276940` (`ControllerMap::SetDefault`) in `src/games/remix/recomp_fast_nx.c` (and added to `tools/opt_gen_nx.py`) to flip `dev == 6` face buttons (`0x40 ↔ 0x20` [A↔B], `0x80 ↔ 0x10` [X↔Y]) across driving action slots (`0..26`, `35..39`) while leaving `POPUP_*` (`27..34`) and menu controls on Switch `A=Accept / B=Back`. Controlled by `MC3_DRIVE_FLIP_FACE` (default ON unless `RECOMP_PAD_LAYOUT=position`).
+- Verified live in Ryujinx (`r57_r18_ctrl_flip`): `[CTRL] flipped driving A<->B, X<->Y across 6 presets (preset0: HB=0x20 WX=0x40 NITRO=0x10 LB=0x80)`.
+- Rebuilt `mc3remix-nx.nro` (`33,468,239` B, SHA-256 `27b81cce43ecb92664d8578be0df26c79d83c15876416b7ffcbcdce461d7eb3c`), staged `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r18-deko3d-ctrl-flip\`, and updated `mc3remix-nx-installer/release/`.
+
 ### 2026-12-30 — `r17-deko3d-lang-fix` (Multi-Language `RECOMP_LANGUAGE` Fix)
 - Diagnosed `!!SS_CreateNewSavegame!!` / `!!ACCEPT!!` / `!!BACK!!` when `RECOMP_LANGUAGE=fr/de/es/it`: `sub_003262C9` (`XGetVideoStandard`) queries `ExQueryNonVolatileSetting(0x103 /* XC_FACTORY_AV_REGION */)` which was unhandled and returned `0`. `sub_002D2410` requires `XGetVideoStandard() == 3` (`PAL_I`) to set `MEM8(0x559960) = 1` and load all 5 `mcstrings_x` tables (`0..4`), while `sub_00268C90` still selected the non-English index from `XC_LANGUAGE`.
 - Added `XC_FACTORY_AV_REGION` (`0x103`) to `xboxrecomp/src/kernel/kernel.h` and `kernel_xbox.c`: returns `XC_FACTORY_AV_PAL_I` (`0x00800300`) + `XC_VIDEO_FLAGS_PAL_60Hz` (`0x00400000`) whenever `RECOMP_LANGUAGE` is non-English (or `RECOMP_PAL=1`), keeping full 60 Hz (`0x3C`) / 30 FPS timing while loading all 5 languages (and keeping NTSC-M in default English).
