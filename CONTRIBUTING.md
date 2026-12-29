@@ -206,8 +206,8 @@ Add `GAME=remix` to any target: `make lift build run GAME=remix`,
 | overrides | `src/games/dub/recomp_manual.c` | `src/games/remix/recomp_manual.c` |
 | discs | `game/`, `game-<edition>/` | `game-remix/`, `game-remix-<edition>/` |
 | generated | `work-dub/` | `work-remix/` |
-| executable, Switch folder | `mcdub3`, `mcdub3-nx/` | `mcdub3remix`, `mcdub3remix-nx/` |
-| NRO | `mcdub3-nx-<edition>.nro` | `mcdub3remix-nx-<edition>.nro` |
+| executable, Switch folder | `mcdub3`, `mcdub3-nx/` | `mcdub3remix`, `mc3remix-nx/` |
+| NRO | `mcdub3-nx-<edition>.nro` | `mc3remix-nx-<edition>.nro` |
 | app identity (Switch, Mac, Windows) | `config/dub/app.env` | `config/remix/app.env` |
 
 Editions: each game runs all its editions on one lift. The DUB Edition's
@@ -681,7 +681,7 @@ releases ([ADR 0005](docs/decisions/0005-switch-releases.md)).
 3. Actions > **Switch build** > Run workflow, with an optional description.
    It runs the tests, then builds an NRO for every edition of every game
    on the runner (`APP_EDITIONS` in each `config/<game>/app.env`):
-   `mcdub3-nx-<edition>.nro`, `mcdub3remix-nx-<edition>.nro`.
+   `mcdub3-nx-<edition>.nro`, `mc3remix-nx-<edition>.nro`.
 4. Try the NRO from the run's artifact on the console.
 5. Actions > **Switch release** > Run workflow (pre-release or not). It
    releases the latest successful build; give a run ID only to release an

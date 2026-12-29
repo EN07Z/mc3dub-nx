@@ -20,8 +20,8 @@ The Switch build can play towards the end until 100% career progress. Playing re
 | ---------------------- | ---------------------------------- | ------------------------------------------------------- |
 | mcdub3-nx-usa.nro      | Midnight Club 3: Dub Edition       | NTSC-U (English)                                        |
 | mcdub3-nx-eur.nro      | Midnight Club 3: Dub Edition       | PAL (Europe: English, French, German, Spanish, Italian) |
-| mcdub3remix-nx-usa.nro | Midnight Club 3: Dub Edition Remix | NTSC-U (English)                                        |
-| mcdub3remix-nx-eur.nro | Midnight Club 3: Dub Edition Remix | PAL (Europe: English, French, German, Spanish, Italian) |
+| mc3remix-nx-usa.nro    | Midnight Club 3: Dub Edition Remix | NTSC-U (English)                                        |
+| mc3remix-nx-eur.nro    | Midnight Club 3: Dub Edition Remix | PAL (Europe: English, French, German, Spanish, Italian) |
 
 ## Installation
 
@@ -39,9 +39,9 @@ SD card (sdmc:)
     │   ├── game-usa/                 ← USA disc
     │   └── game-eur/                 ← European disc
     │
-    └── mcdub3remix-nx/               ← Dub Edition Remix
-        ├── mcdub3remix-nx-usa.nro
-        ├── mcdub3remix-nx-eur.nro
+    └── mc3remix-nx/                  ← Dub Edition Remix
+        ├── mc3remix-nx-usa.nro
+        ├── mc3remix-nx-eur.nro
         ├── game-usa/                 ← USA disc
         └── game-eur/                 ← European disc
 ```
@@ -70,7 +70,7 @@ make save-sync-down HOST_IP=192.168.1.20 GAME=remix              # the Remix's p
 make save-sync-down HOST_IP=192.168.1.20 GAME=remix EDITION=usa  # its USA disc's
 ```
 
-On the Switch the profiles are inside the disc folder the game plays from: `game-<edition>/UDATA` when that folder is on the card (e.g. `sdmc:/switch/mcdub3remix-nx/game-eur/`), otherwise `game/UDATA`. The tool looks there by itself.
+On the Switch the profiles are inside the disc folder the game plays from: `game-<edition>/UDATA` when that folder is on the card (e.g. `sdmc:/switch/mc3remix-nx/game-eur/`), otherwise `game/UDATA`. The tool looks there by itself.
 
 Both commands show the direction before copying (Switch to computer, or computer to Switch) and which profiles will be created or overwritten, and ask to confirm (`YES=1` skips the question). `HOST_IP` is the Switch's address, shown by its FTP server. The port is 21 by default; for another, add it after the IP: `HOST_IP=192.168.1.20:5000`. Profiles are added or replaced, never deleted, and the receiving side is backed up to `work-dub/saves-backup/` first. `PROFILE=` syncs one profile, by folder or by name (`PROFILE=laurd`), `LIST=1` only shows both sides, `FTP_USER=`/`FTP_PASS=` if the server asks for a login (a server that requires encryption, FTPS, works too).
 

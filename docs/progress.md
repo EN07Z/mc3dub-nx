@@ -295,6 +295,15 @@
 
 ### Next Steps
 - Test `build\r12-deko3d-pressback-fix\` on real Nintendo Switch hardware (if updating from `r10` or earlier, also copy `shaders/mc3dub.dkpk`; from `r11`, `mc3dub.dkpk` is unchanged): verify `PRESS BACK` slides in flush with the left edge, has zero thin black borders while open or sliding, and disappears completely on slide-out while keeping `r10`/`r11` locked-30 FPS and visual fixes.
+
+### 2026-12-30 — `r13-deko3d-rebrand` (NRO Title, Author, Icon, Folder & GitHub Repo Rename)
+- Renamed NRO hbmenu/NACP metadata (`CMakeLists.txt`, `switch/app.env`, `config/remix/app.env`):
+  - Title: `"Midnight Club 3 (Xbox recomp)"` → `"Midnight Club 3: DUB Edition Remix"`
+  - Author: `"mcdub3remix-nx"` → `"Laure Ladastra, EN07Z"`
+  - Icon: embedded user-provided cover artwork converted via `tools/app_icon.py switch` to a bare `256×256` baseline JPEG (`57,111 B`, gitignored under `assets/cover-art-remix.jpg`).
+- Renamed Switch game folder from `mcdub3remix-nx` to `mc3remix-nx` (`CMakeLists.txt`, `config/remix/app.env`, `config/remix/game.env`, `switch/build.sh`, `src/mc3_func_prof.c`, `nv2a_dk.c`, `README.md`, `CONTRIBUTING.md`, `tools/save_sync.py`, `tools/dk_shaders.py`, `.github/workflows/switch-release.yml`). `MC3_APP` stays `mcdub3remix` so `mcdub3remix_env.txt` and `mcdub3remix_log.txt` remain compatible.
+- Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
+- Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 - Extended playthrough (career progression, Atlanta/Detroit/Tokyo, rain, garage customization) to capture any remaining `ProgRec`s via `progcache_missing.bin` into `mc3dub.dkpk`.
 - Complete remaining optional parity items (`hd_pack` background upload hook, `RECOMP_GL_UI_SCALE`, `RECOMP_GL_DUMP` / F12 frame dumps, and removing `MC3_VULKAN` from Switch build options once signed off).
 

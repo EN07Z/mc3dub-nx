@@ -4,7 +4,7 @@
 #   <SD>/switch/mcdub3-nx/mcdub3-nx-<edition>.nro   the edition of the lift
 #                                             (config/<game>/xbe_facts.h: usa, ...);
 #                                             -vulkan added for that
-#   (GAME=remix: <SD>/switch/mcdub3remix-nx/mcdub3remix-nx-<edition>.nro,
+#   (GAME=remix: <SD>/switch/mc3remix-nx/mc3remix-nx-<edition>.nro,
 #   mcdub3remix_env.txt, ...: config/remix/game.env)
 #   <SD>/switch/mcdub3-nx/game/               the extracted disc (never the ISO)
 #   <SD>/switch/mcdub3-nx/mcdub3_env.txt      optional KEY=VALUE runtime switches

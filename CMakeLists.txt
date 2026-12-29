@@ -55,19 +55,21 @@ endif()
 # On the Switch: sdmc:/switch/<MC3_SD_DIR>/ for the game, saves, settings and
 # caches; files in it are named after MC3_APP (<MC3_APP>.nro, _env.txt, _log.txt).
 # Per game: mcdub3 / mcdub3-nx for the DUB Edition, mcdub3remix /
-# mcdub3remix-nx for the Remix (config/<game>/game.env says the same for
+# mc3remix-nx for the Remix (config/<game>/game.env says the same for
 # the scripts). The executable is named after MC3_APP too.
 if(MC3_GAME STREQUAL "remix")
     set(_app "mcdub3remix")
+    set(_sd_dir "mc3remix-nx")
     set(MC3_GAME_TITLE "Midnight Club 3: DUB Edition Remix")
     set(MC3_DISC_PREFIX "game-remix")
 else()
     set(_app "mcdub3")
+    set(_sd_dir "mcdub3-nx")
     set(MC3_GAME_TITLE "Midnight Club 3: DUB Edition")
     set(MC3_DISC_PREFIX "game")
 endif()
 set(MC3_APP "${_app}" CACHE STRING "Application name: the NRO, the executable and their files")
-set(MC3_SD_DIR "${_app}-nx" CACHE STRING "Switch data directory, sdmc:/switch/<this>")
+set(MC3_SD_DIR "${_sd_dir}" CACHE STRING "Switch data directory, sdmc:/switch/<this>")
 set(XBOXRECOMP_APP_NAME "${MC3_SD_DIR}" CACHE STRING "" FORCE)
 
 # Native Deko3D renderer on Switch (default ON: no Mesa/EGL/GL/drm_nouveau).
@@ -300,8 +302,8 @@ endif()
 
 # ── Nintendo Switch homebrew (devkitA64 + libnx) ────────────────
 if(NINTENDO_SWITCH)
-    set(MC3_SWITCH_TITLE "Midnight Club 3 (Xbox recomp)" CACHE STRING "Title in hbmenu")
-    set(MC3_SWITCH_AUTHOR "${MC3_SD_DIR}" CACHE STRING "Author in hbmenu")
+    set(MC3_SWITCH_TITLE "${MC3_GAME_TITLE}" CACHE STRING "Title in hbmenu")
+    set(MC3_SWITCH_AUTHOR "Laure Ladastra, EN07Z" CACHE STRING "Author in hbmenu")
     set(MC3_SWITCH_VERSION "0.0.1" CACHE STRING "Version in hbmenu")   # switch/build.sh sets all four
     set(MC3_SWITCH_ICON "" CACHE FILEPATH
         "256x256 baseline JPEG icon (switch/build.sh: from config/<game>/app.env APP_ICON; libnx default when empty)")

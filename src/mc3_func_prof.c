@@ -96,10 +96,14 @@ static NOINST uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#ifndef MC3_SD_DIR
+#  define MC3_SD_DIR "mc3remix-nx"
+#endif
+
 static NOINST void dump_profile(const char *tag, uint32_t frames)
 {
     uintptr_t base = (uintptr_t)&sub_00012000;
-    FILE *fp = fopen("sdmc:/switch/mcdub3remix-nx/mc3_prof.txt", "w");
+    FILE *fp = fopen("sdmc:/switch/" MC3_SD_DIR "/mc3_prof.txt", "w");
     if (!fp) fp = stderr;
     fprintf(fp, "# MC3 Core0 Function Profile (%s)\n", tag);
     fprintf(fp, "BASE_SUB_00012000=0x%llx\n", (unsigned long long)base);

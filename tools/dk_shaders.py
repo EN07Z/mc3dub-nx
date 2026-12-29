@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-dk_shaders.py -- Offline DKSH Maxwell shader pipeline for mc3dub-nx (Deko3D).
+dk_shaders.py -- Offline DKSH Maxwell shader pipeline for mc3remix-nx (Deko3D).
 
 Compiles:
   1. All fixed-pass shaders (fullscreen VS, color-to-depth, zconv, movie YUV
@@ -572,7 +572,7 @@ def write_pack(out_path: str, entries: list[tuple[int, int, bytes]]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Compile mc3dub-nx DKSH shader pack (mc3dub.dkpk)")
+    ap = argparse.ArgumentParser(description="Compile mc3remix-nx DKSH shader pack (mc3dub.dkpk)")
     ap.add_argument("--out", required=True, help="Output .dkpk file path")
     ap.add_argument("--progcache", action="append", default=[], help="NVPC progcache.bin (repeatable)")
     ap.add_argument("--uam", default=None, help="Path to devkitPro uam binary")

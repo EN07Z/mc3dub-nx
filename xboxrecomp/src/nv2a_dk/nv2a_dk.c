@@ -19,7 +19,7 @@
  *
  * Credits: Renut / masterspike52 (Deko3D architecture reference),
  *          devkitPro / fincs (deko3d & uam), sp00nznet (xboxrecomp),
- *          EN07Z (mc3dub-nx), antoxa2584x (nfsu2-sw),
+ *          EN07Z (mc3remix-nx), antoxa2584x (nfsu2-sw),
  *          ip-xc (thug2-nx), SantiBros (SpiderMan2-2004-NX), nx-mod (haloce-nx),
  *          MasaGratoR (SaltyNX), StevensND (nfsmw-nx SaltyNX template).
  */
@@ -51,7 +51,7 @@ extern int  saltynx_is_docked(int real_docked);
 extern int  nv2a_exec_busy_percent(void);
 
 #ifndef XBOXRECOMP_APP_NAME
-#  define XBOXRECOMP_APP_NAME "mcdub3remix-nx"
+#  define XBOXRECOMP_APP_NAME "mc3remix-nx"
 #endif
 
 /* ── Pool sizes (Switch 4 GiB title-takeover budget) ───────────────── */

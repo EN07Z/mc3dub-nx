@@ -14,7 +14,7 @@
                  where the game writes them, in its disc folder as the NRO
                  picks it: /switch/<MC3_SD_DIR>/game-<edition>/UDATA if that
                  disc folder is on the card, else .../game/UDATA
-                 (<MC3_SD_DIR>: mcdub3-nx, GAME=remix mcdub3remix-nx;
+                 (<MC3_SD_DIR>: mcdub3-nx, GAME=remix mc3remix-nx;
                  <edition>: EDITION=, else the local disc's, e.g. eur for
                  game-remix-eur/)
   --user / --password
