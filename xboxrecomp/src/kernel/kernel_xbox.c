@@ -163,6 +163,18 @@ static ULONG xbox_language(void)
     return lang;
 }
 
+/* Report PAL-I + PAL 60 Hz when a non-English dashboard language is selected
+ * (or RECOMP_PAL=1): titles such as Midnight Club 3 check XGetVideoStandard()
+ * == AV_STANDARD_PAL_I (3) before loading multi-language string tables, while
+ * XC_VIDEO_FLAGS_PAL_60Hz keeps full 60 Hz timing instead of dropping to 50 Hz. */
+static int xbox_video_pal(void)
+{
+    const char *e = getenv("RECOMP_PAL");
+    if (e && *e)
+        return e[0] != '0';
+    return xbox_language() != 1;
+}
+
 NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
     ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength)
 {
@@ -183,10 +195,23 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* NTSC 480i, widescreen unless RECOMP_WIDESCREEN=0. HDTV modes
-         * stay off: the presenter scales whatever the title renders. */
+        /* 480i widescreen unless RECOMP_WIDESCREEN=0, plus PAL_60Hz when
+         * reporting PAL-I so multi-language PAL titles stay at 60 Hz. HDTV
+         * modes stay off: the presenter scales whatever the title renders. */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = xbox_video_widescreen() ? XC_VIDEO_FLAGS_WIDESCREEN : 0;
+            ULONG flags = xbox_video_widescreen() ? XC_VIDEO_FLAGS_WIDESCREEN : 0;
+            if (xbox_video_pal())
+                flags |= XC_VIDEO_FLAGS_PAL_60Hz;
+            *(PULONG)Value = flags;
+            if (Type) *Type = 4; /* REG_DWORD */
+            if (ResultLength) *ResultLength = sizeof(ULONG);
+        }
+        break;
+
+    case XC_FACTORY_AV_REGION:
+        /* XGetVideoStandard() reads byte 1 ((val >> 8) & 0xFF). */
+        if (ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = xbox_video_pal() ? XC_FACTORY_AV_PAL_I : XC_FACTORY_AV_NTSC_M;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }

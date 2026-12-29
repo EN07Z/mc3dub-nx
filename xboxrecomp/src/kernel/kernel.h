@@ -1057,6 +1057,14 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_MISC                   0x11
 #define XC_DVD_REGION             0x12
 #define XC_MAX_OS                 0xFF
+#define XC_FACTORY_AV_REGION      0x103
+
+/* Factory AV region values for ExQueryNonVolatileSetting(XC_FACTORY_AV_REGION).
+ * XGetVideoStandard() returns byte 1 ((value >> 8) & 0xFF):
+ *   1 = AV_STANDARD_NTSC_M, 2 = AV_STANDARD_NTSC_J, 3 = AV_STANDARD_PAL_I. */
+#define XC_FACTORY_AV_NTSC_M      0x00400100u
+#define XC_FACTORY_AV_NTSC_J      0x00400200u
+#define XC_FACTORY_AV_PAL_I       0x00800300u
 
 /* Older spellings kept so existing call sites still build. */
 #define XC_PARENTAL_CONTROL       XC_P_CONTROL_GAMES

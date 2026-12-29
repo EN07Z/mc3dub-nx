@@ -305,6 +305,12 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r17-deko3d-lang-fix` (Multi-Language `RECOMP_LANGUAGE` Fix)
+- Diagnosed `!!SS_CreateNewSavegame!!` / `!!ACCEPT!!` / `!!BACK!!` when `RECOMP_LANGUAGE=fr/de/es/it`: `sub_003262C9` (`XGetVideoStandard`) queries `ExQueryNonVolatileSetting(0x103 /* XC_FACTORY_AV_REGION */)` which was unhandled and returned `0`. `sub_002D2410` requires `XGetVideoStandard() == 3` (`PAL_I`) to set `MEM8(0x559960) = 1` and load all 5 `mcstrings_x` tables (`0..4`), while `sub_00268C90` still selected the non-English index from `XC_LANGUAGE`.
+- Added `XC_FACTORY_AV_REGION` (`0x103`) to `xboxrecomp/src/kernel/kernel.h` and `kernel_xbox.c`: returns `XC_FACTORY_AV_PAL_I` (`0x00800300`) + `XC_VIDEO_FLAGS_PAL_60Hz` (`0x00400000`) whenever `RECOMP_LANGUAGE` is non-English (or `RECOMP_PAL=1`), keeping full 60 Hz (`0x3C`) / 30 FPS timing while loading all 5 languages (and keeping NTSC-M in default English).
+- Visually verified in Ryujinx (`r55_r17_lang_fr_menu`, `r56_r17_lang_fr_save`) with `RECOMP_LANGUAGE=fr`: crisp French legal text & title screen (`"APPUYER SUR START POUR COMMENCER"`) at `30.01 FPS`.
+- Rebuilt `mc3remix-nx.nro` (`33,464,143` B, SHA-256 `345efb2d3b5c41690395a4cdda617ac468a9ce85414c856b208dc73333f78837`), staged `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r17-deko3d-lang-fix\`, and updated `mc3remix-nx-installer/release/`.
+
 ### 2026-12-30 — `r16-deko3d-usa-universal` (Universal PAL Europe + NTSC-U USA NRO)
 - Audited USA Remix ISO (`C:\Users\Aykhan\Documents\recomps\mc3dub\game\Midnight Club 3 - DUB Edition Remix (USA).iso`): exact match to `config/remix/xbe_editions.h` (`0xb9644e6610d2f14a`), all 35 XBE sections identical in size/VA, only 1 code byte difference (`0x001525FC: ja -> jae`, already lifted with `g_recomp_xbe_variant == 1` in `recomp_0024.c`), 19 `.rdata` bytes (PE link timestamp + PDB GUID), and all 908 disc files identical in path and size.
 - Updated `src/main.c` (`game_main()`) to probe `game-<MC3_PACKAGE_EDITION>/`, `game/`, and every edition in `MC3_XBE_EDITIONS` (`game-eur/`, `game-usa/`) so one universal `mc3remix-nx.nro` (`MC3_PACKAGE_EDITION="universal"`) runs both PAL Europe and NTSC-U USA discs without `MC3_GAME_DIR` overrides.
