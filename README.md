@@ -11,14 +11,15 @@ This repository contains no game files. You need your own copy of the original X
 ## Playing it on the Switch
 
 1. Open the web installer: **https://en07z.github.io/mc3remix-nx-installer/**
-2. Choose your original Xbox disc (`.iso` / `.xiso` image or extracted folder with `default.xbe`, `assets_x.dat`, `banks.dat`, and `video/`), then press **Create mc3remix-nx.zip**. Everything runs in your browser; your game files stay on your computer.
-3. Extract `mc3remix-nx.zip` to the root of your SD card (it creates `switch/mc3remix-nx/` with `mc3remix-nx-eur.nro`, `shaders/mc3dub.dkpk`, `mcdub3remix_env.txt`, and your game files).
-4. Launch `mc3remix-nx-eur.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or create a forwarder in **Sphaira** pointing to `sdmc:/switch/mc3remix-nx/mc3remix-nx-eur.nro`.
+2. Choose your original Xbox disc — **PAL Europe** or **NTSC-U USA** (`.iso` / `.xiso` image or extracted folder with `default.xbe`, `assets_x.dat`, `banks.dat`, and `video/`), then press **Create mc3remix-nx.zip**. Everything runs in your browser; your game files stay on your computer.
+3. Extract `mc3remix-nx.zip` to the root of your SD card (it creates `switch/mc3remix-nx/` with the universal `mc3remix-nx.nro`, `shaders/mc3dub.dkpk`, `mcdub3remix_env.txt`, and your game files).
+4. Launch `mc3remix-nx.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or create a forwarder in **Sphaira** pointing to `sdmc:/switch/mc3remix-nx/mc3remix-nx.nro`.
 
 **Updating from an earlier build:**
-- **Folder rename (`r13`+):** the Switch folder is now `sdmc:/switch/mc3remix-nx/` (previously `mcdub3remix-nx/`). Rename your existing folder to keep `game-eur/`, `save/`, and `mcdub3remix_env.txt`.
+- **Universal NRO (`r16`+):** `mc3remix-nx.nro` auto-detects both PAL Europe (`game-eur/`) and NTSC-U USA (`game-usa/` or `game/`) discs and selects the USA branch variant (`0x001525FC`) at runtime; delete any older `mc3remix-nx-eur.nro` so hbmenu doesn't list two entries.
+- **Folder rename (`r13`+):** the Switch folder is now `sdmc:/switch/mc3remix-nx/` (previously `mcdub3remix-nx/`). Rename your existing folder to keep `game-eur/` / `game-usa/`, `save/`, and `mcdub3remix_env.txt`.
 - **Shader pack:** `shaders/mc3dub.dkpk` must sit next to the NRO (`199` precompiled Maxwell DKSH modules, `351.8 KiB`). Replace it whenever a release notes an updated pack (`r11`+).
-- **Saves:** Xbox profiles live in `UDATA/54540079/` inside `game-eur/` (or `game/`). Original Xbox saves (`.gsx` / `.mc3`) can be imported with `make import-save` and synced over FTP with `make save-sync-down` / `make save-sync-up` (PS2 saves are not compatible).
+- **Saves:** Xbox profiles live in `UDATA/54540079/` inside `game-eur/`, `game-usa/`, or `game/`. Original Xbox saves (`.gsx` / `.mc3`) can be imported with `make import-save` and synced over FTP with `make save-sync-down` / `make save-sync-up` (PS2 saves are not compatible).
 
 Features:
 
@@ -28,6 +29,7 @@ Features:
 - **SaltyNX overlay compatibility** (`src/switch_saltynx.{h,c}`): works with Status Monitor Overlay and ReverseNX-RT (`nwindowSetTransform(0)` + 1 Hz heartbeat; `RECOMP_SALTYNX=0` turns it off).
 - **Native Bink video & XACT/WMA audio**: FFmpeg-decoded intro/cutscene movies with synchronized sound and GPU upscaling, plus optimized APU mixing (`4096`-entry LUT, cached LPF, `-O3`).
 - **RenderDoc- & hardware-verified visual fixes**: unconditional `dk_fix_tile_size()` for mipmapped `h=32` DXT building signs (`PARKING`, Hank's `HOTEL`), full hashing for linear CPU-written intro videos (`rockstar.bik`, `sdlogo.bik`), `3×12` steady 4:3 auto-fill fixing garage Buy Vehicles car-switching zoom, minimap `SET_CLEAR_RECT` border fix, `RACE OVER` physics clamp (`MC3_MAX_DT=0.042f`), and `PRESS BACK` HUD safe-zone/edge-clamp fix (`MC3_HUD_INDICATOR_FIX=1`).
+- **Optional `.lz4b` compression (`r15`+):** transparent block-compressed file reader (`xboxrecomp/src/kernel/lz4_blocks.{h,c}`, LZ4 1.10.0 + ZXC 0.15.0) — cuts ~1.3 GB off the SD card when enabled in the web installer.
 - **Runtime configuration**: optional `KEY=VALUE` overrides in `sdmc:/switch/mc3remix-nx/mcdub3remix_env.txt` (full reference: [switch/mcdub3_env.example.txt](switch/mcdub3_env.example.txt)). Key defaults: `RECOMP_GL_SCALE=auto`, `RECOMP_WIDESCREEN=1`, `RECOMP_GL_SQUARE=1`, `RECOMP_GL_FXAA=1`, `RECOMP_GL_SHARPEN=0.5`, `RECOMP_PAD_LAYOUT=label`, `RECOMP_RUMBLE=1`, `RECOMP_QUIET=1`.
 - Logs write to `sdmc:/switch/mc3remix-nx/mcdub3remix_log.txt` (previous run kept as `mcdub3remix_log_prev.txt`).
 

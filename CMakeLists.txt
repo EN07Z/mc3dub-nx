@@ -140,9 +140,9 @@ set(MC3_VERSION "1.0.0" CACHE STRING "Release version (config/<game>/app.env APP
 set(MC3_BUILD_ID "local" CACHE STRING "Build identifier (CI run, commit)")
 set_property(SOURCE src/main.c APPEND PROPERTY COMPILE_DEFINITIONS
     MC3_VERSION="${MC3_VERSION}" MC3_BUILD_ID="${MC3_BUILD_ID}")
-# The edition this package is for (make switch EDITION=eur ->
-# mcdub3-nx-eur.nro); empty: the lifted one (config/xbe_facts.h).
-set(MC3_PACKAGE_EDITION "" CACHE STRING "Edition of this package (usa, eur); empty: the lifted one")
+# The edition this package is for (empty or "universal": probes game/, game-eur/,
+# game-usa/ and runs every edition in config/<game>/xbe_editions.h).
+set(MC3_PACKAGE_EDITION "universal" CACHE STRING "Edition of this package (universal, eur, usa)")
 if(MC3_PACKAGE_EDITION)
     set_property(SOURCE src/main.c src/android_host.c APPEND PROPERTY COMPILE_DEFINITIONS
         MC3_PACKAGE_EDITION="${MC3_PACKAGE_EDITION}")

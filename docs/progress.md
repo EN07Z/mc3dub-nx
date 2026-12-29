@@ -305,6 +305,12 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r16-deko3d-usa-universal` (Universal PAL Europe + NTSC-U USA NRO)
+- Audited USA Remix ISO (`C:\Users\Aykhan\Documents\recomps\mc3dub\game\Midnight Club 3 - DUB Edition Remix (USA).iso`): exact match to `config/remix/xbe_editions.h` (`0xb9644e6610d2f14a`), all 35 XBE sections identical in size/VA, only 1 code byte difference (`0x001525FC: ja -> jae`, already lifted with `g_recomp_xbe_variant == 1` in `recomp_0024.c`), 19 `.rdata` bytes (PE link timestamp + PDB GUID), and all 908 disc files identical in path and size.
+- Updated `src/main.c` (`game_main()`) to probe `game-<MC3_PACKAGE_EDITION>/`, `game/`, and every edition in `MC3_XBE_EDITIONS` (`game-eur/`, `game-usa/`) so one universal `mc3remix-nx.nro` (`MC3_PACKAGE_EDITION="universal"`) runs both PAL Europe and NTSC-U USA discs without `MC3_GAME_DIR` overrides.
+- Verified live in Ryujinx (`r52_r16_usa_lz4b_smoke` and `r53_r16_usa_assets_lz4b`): `mc3remix-nx.nro` auto-detected `sdmc:/switch/mc3remix-nx/game-usa/default.xbe`, logged `disc: edition usa, branch variant 1`, transparently opened `.lz4b`-compressed `assets_x.dat` (LZ4 v1) and `audio/XStreams/dx.xwb` (ZXC v2) with `STATUS_SUCCESS`, played intro movies via native FFmpeg, and reported zero missing shaders.
+- Staged `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r16-deko3d-usa-universal\switch\mc3remix-nx\mc3remix-nx.nro` (`33,464,143` B, SHA-256 `62facd26b0aa191bf1f68c266959b76afd0ba70e895cce92d18a774984ce6d27`) and updated `mc3remix-nx-installer` to ship universal `mc3remix-nx.nro`.
+
 ### 2026-12-30 — `r15-deko3d-lz4b` (Optional `.lz4b` Game File Compression)
 - Added transparent `.lz4b` block-compressed reader (`xboxrecomp/src/kernel/lz4_blocks.{h,c}`, `zxc_nx_compat.h`, and vendored LZ4 1.10.0 BSD 2-Clause + ZXC 0.15.0 BSD 3-Clause sources under `xboxrecomp/src/kernel/thirdparty/`), matching `rr6-nx` / `rr6-nx-installer` (`RXLZ4BLK` v1 LZ4 / v2 ZXC, `RXLZ4END` footer).
 - Hooked `.lz4b` transparently into `kernel_file.c` POSIX backend (`NtCreateFile`, `NtReadFile`, `NtClose`, `NtQueryInformationFile`, `NtSetInformationFile`, `NtQueryFullAttributesFile`, `NtQueryDirectoryFile`) and `kernel_path.c` (`fix_case()`). Uncompressed siblings always win when present.

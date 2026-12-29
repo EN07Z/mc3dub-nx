@@ -58,9 +58,10 @@ static int setenv(const char *name, const char *value, int overwrite)
 #endif
 /* The edition this package is for (make switch EDITION=eur:
  * mcdub3-nx-eur.nro): its disc folder on the SD card, game-<edition>/, is
- * looked for first. Default: the lifted one. */
+ * looked for first. Empty or "universal" probes game/ and every edition in
+ * MC3_XBE_EDITIONS (e.g. game-eur/, game-usa/). */
 #ifndef MC3_PACKAGE_EDITION
-#  define MC3_PACKAGE_EDITION MC3_EDITION
+#  define MC3_PACKAGE_EDITION "universal"
 #endif
 
 #ifndef MC3_SD_DIR
@@ -611,7 +612,7 @@ static int xbe_matches_lift(const void *data, size_t size)
                  i ? ", " : "", known[i].name);
     }
     snprintf(msg, sizeof msg,
-             "This build runs Midnight Club 3: DUB Edition from the %s disc "
+             "This build runs " MC3_GAME_TITLE " from the %s disc "
              "(default.xbe of %u bytes). The default.xbe found is %zu bytes%s: "
              "another edition or a modified file. Use the original disc files "
              "of a supported edition.",
@@ -716,16 +717,49 @@ static int game_main(void)
     if (!game_dir || !game_dir[0]) {
         game_dir = MC3_DEFAULT_GAME_DIR;
 #ifdef __SWITCH__
-        /* Several editions on one card, as on a computer: this NRO's
-         * game-<edition>/ if it holds a disc, else game/. */
+        /* Probe edition folders on the SD card so one universal NRO boots any
+         * supported edition: package-specific game-<edition>/ (if pinned),
+         * then game/, then every known edition in MC3_XBE_EDITIONS
+         * (e.g. game-eur/, game-usa/). */
         static char ed_dir[256];
-        FILE *probe;
-        snprintf(ed_dir, sizeof ed_dir, "sdmc:/switch/" MC3_SD_DIR "/game-%s/default.xbe",
-                 MC3_PACKAGE_EDITION);
-        if ((probe = fopen(ed_dir, "rb")) != NULL) {
-            fclose(probe);
-            *strrchr(ed_dir, '/') = 0;
-            game_dir = ed_dir;
+        static const char *const known_editions[] = {
+#define MC3_ED_NAME(name, fnv, region, version) name,
+            MC3_XBE_EDITIONS(MC3_ED_NAME)
+#undef MC3_ED_NAME
+        };
+        const char *pkg_ed = MC3_PACKAGE_EDITION;
+        FILE *probe = NULL;
+        int found = 0;
+
+        if (pkg_ed[0] && strcmp(pkg_ed, "universal") != 0 && strcmp(pkg_ed, "all") != 0) {
+            snprintf(ed_dir, sizeof ed_dir, "sdmc:/switch/" MC3_SD_DIR "/game-%s/default.xbe", pkg_ed);
+            if ((probe = fopen(ed_dir, "rb")) != NULL) {
+                fclose(probe);
+                *strrchr(ed_dir, '/') = 0;
+                game_dir = ed_dir;
+                found = 1;
+            }
+        }
+        if (!found) {
+            snprintf(ed_dir, sizeof ed_dir, "%s/default.xbe", MC3_DEFAULT_GAME_DIR);
+            if ((probe = fopen(ed_dir, "rb")) != NULL) {
+                fclose(probe);
+                found = 1;
+            }
+        }
+        if (!found) {
+            size_t ei;
+            for (ei = 0; ei < sizeof known_editions / sizeof known_editions[0]; ei++) {
+                snprintf(ed_dir, sizeof ed_dir, "sdmc:/switch/" MC3_SD_DIR "/game-%s/default.xbe",
+                         known_editions[ei]);
+                if ((probe = fopen(ed_dir, "rb")) != NULL) {
+                    fclose(probe);
+                    *strrchr(ed_dir, '/') = 0;
+                    game_dir = ed_dir;
+                    found = 1;
+                    break;
+                }
+            }
         }
 #endif
     }

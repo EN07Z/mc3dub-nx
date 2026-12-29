@@ -36,10 +36,16 @@ SD="${SD_ROOT:-$MC3_WORK/switch_sd}"
 # package and the disc folder it looks in first (game-<edition>/).
 LIFT_EDITION=$(mc3_lift_edition)
 [ -n "$LIFT_EDITION" ] || mc3_fail "config/$MC3_GAME/xbe_facts.h has no MC3_EDITION: make lift GAME=$MC3_GAME"
-EDITION="${EDITION:-$LIFT_EDITION}"
+EDITION="${EDITION:-universal}"
 KNOWN=$(sed -n 's/.*X("\([a-z0-9_-]*\)".*/\1/p' "$MC3_CONFIG/xbe_editions.h" | tr '\n' ' ')
-case " $KNOWN " in *" $EDITION "*) ;; *) mc3_fail "EDITION=$EDITION is not in config/$MC3_GAME/xbe_editions.h (there: $KNOWN)";; esac
-NRO_NAME="$MC3_SD_DIR-$EDITION"
+if [ "$EDITION" = "universal" ] || [ "$EDITION" = "all" ]; then
+    NRO_NAME="$MC3_SD_DIR"
+    APP_ED="$LIFT_EDITION"
+else
+    case " $KNOWN " in *" $EDITION "*) ;; *) mc3_fail "EDITION=$EDITION is not in config/$MC3_GAME/xbe_editions.h (there: $KNOWN or universal)";; esac
+    NRO_NAME="$MC3_SD_DIR-$EDITION"
+    APP_ED="$EDITION"
+fi
 SUFFIX=""
 if [ "${GL:-0}" = "1" ]; then
     SUFFIX="-gl"; NRO_NAME="$NRO_NAME-gl"
@@ -68,8 +74,8 @@ JOBS="${JOBS:-$(mc3_default_jobs)}"
 # artwork as hbmenu wants it (256x256 baseline JPEG, work-<game>/icons/),
 # made on the host by make switch; none: hbmenu's default.
 mc3_app_env
-APP_NAME=$(mc3_app_var NAME "$EDITION")
-ICON=$(mc3_switch_icon "$EDITION")
+APP_NAME=$(mc3_app_var NAME "$APP_ED")
+ICON=$(mc3_switch_icon "$APP_ED")
 echo "  $APP_NAME $APP_VERSION ($EDITION), icon: $([ -n "$ICON" ] && echo "${ICON#$MC3_REPO/}" || echo none)"
 TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"
 if [ "$MC3_HOST" = windows ] && [ ! -x /usr/bin/cmake ]; then
