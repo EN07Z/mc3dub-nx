@@ -305,6 +305,30 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r20-deko3d-longrun-fix` (20-Minute Gameplay CPU Degradation Fixes)
+- **Forensic analysis of Switch hardware capture** (`2026123006145700-542F03566F62152524680D078376F64B.mp4`, ~18 min after boot, 720p handheld 384 MHz):
+  - Motion-diff across all 898 frames + Status Monitor telemetry showed `t=0..11s` at `30/30` unique frames/s (`C0 42–65%`, `C1 37–53%`, `C2 21–24%`, `GPU 79–89%@384`, `1021 MHz`, `50°C` — no thermal throttling), followed by severe slowdown at `t=21..26s` down to **`12–16 FPS`** (`67–100 ms/f`), **`C0 = 99–100%`**, **`C2` spiking `22% → 35–45%`**, while **`C1` dropped to `12–29%`** and **`GPU` dropped to `27–40%@384`** — even on an empty street with 0 opponent cars. Pinpointed 100% to time-dependent CPU/lock contention on Core 0 + Core 2.
+- **Root causes fixed**:
+  1. **Handle registry tombstone death spiral + self-thread mutex contention (`xboxrecomp/src/platform/win32_compat.c`)**:
+     - `s_reg[65536]` (`512 KB`) marked closed handles with permanent `W32_REG_TOMB` tombstones and never compacted/rehashed; after ~20 min of handle churn, lookups and non-handle misses scanned up to all `65,536` slots under global `s_reg_lock`. Furthermore, `RECOMP_GIL_EAGER=1` called `GetThreadPriority(GetCurrentThread())` on every `gil_lock()` where worker threads return `(HANDLE)t_self_obj` and went through `obj_from()` + `s_reg_lock`.
+     - Replaced `W32_REG_TOMB` with Knuth Algorithm R backward-shift deletion (zero tombstones forever) and added lock-free `t_self_obj` TLS fast paths in `GetThreadPriority`, `SetThreadPriority`, `GetThreadId`, and `QueueUserAPC`.
+  2. **`g_ke_shadow[4096]` flat linear scan (twice per Ke wait/signal) (`xboxrecomp/src/kernel/kernel_bridge.c`)**:
+     - Replaced the 4,096-entry linear scan under `g_ke_shadow_cs` with an 8,192-slot open-addressed hash table (multiplicative hash + backward-shift deletion + atomic `g_ke_shadow_count` zero-lock fast-reject + `BRIDGE_HANDLE_TAG` fast-reject) and removed duplicate `ke_shadow_lookup` calls in `KeSetEvent`, `KeWaitForSingleObject`, `KeWaitForMultipleObjects`, `KePulseEvent`, `KeReleaseSemaphore`, and `KeResetEvent`.
+  3. **`s_handle_table[16384]` double full-table spinlock scan (`xboxrecomp/src/kernel/kernel_bridge.c`)**:
+     - Added `s_handle_hwm` high-water-mark tracking + single-pass lookup/allocation (shrunk on `bridge_take_handle`) and AArch64 `yield` hints on `handle_table_lock` / `dpc_lock`.
+  4. **`g_cs_table[4096]` overflow & clustering (`xboxrecomp/src/kernel/kernel_rtl.c`)**:
+     - Expanded `XBOX_CS_TABLE_SIZE` 16× (`4,096 → 65,536` slots) with multiplicative hashing, full-table fast-exit, and lazy `calloc()` allocation (reducing NRO `.bss` from `47.80 MB` to `47.37 MB`, `-426 KiB` vs `r19`).
+  5. **`g_heap_blocks[65536]` uncompacted zombie holes & O(N) scans (`xboxrecomp/src/kernel/xbox_memory_layout.c`)**:
+     - Eliminated `size == 0` coalescing holes via `heap_insert`/`heap_remove`, switched `xbox_HeapFree` and `xbox_HeapBlockSize` to O(log N) binary search, added top-block reclaim into `g_heap_next`, and added `free_count`/`first_free` hints to both heap and contiguous allocators.
+  6. **GPU image pool free-list fragmentation (`xboxrecomp/src/nv2a_dk/dk_tex.c`)**:
+     - Fixed `dk_img_pool_free()` to iteratively coalesce both left and right adjacent free blocks and reclaim back into `p->off`.
+  7. **Ungated `[PATH]` stderr spam (`xboxrecomp/src/kernel/kernel_path.c`)**:
+     - Gated per-open `[PATH]` lines behind `RECOMP_QUIET=1`.
+- **Verification**:
+  - Host churn stress benchmark (`200,000` handle create/close cycles): `s_reg` lookup improved from **`299.33 ms` (`32,768.5` probes/lookup)** to **`0.0208 ms` (`0.500` probes/lookup)** — **14,391× faster**; heap allocator passed `50,000` random mixed-alignment alloc/free cycles and reclaimed cleanly to `0` blocks (`next=0x01000000`).
+  - Clean AArch64 Switch build (`mc3remix-nx.nro`, `33,468,239` B, SHA-256 `5c55397644d806f3a760090b445609d0be52cde0cd3008f666540594a765014f`, `.bss` `-426 KiB` vs `r19`), staged at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r20-deko3d-longrun-fix\`.
+  - 125-second live Ryujinx run (`MC3_PERF=5`): `30.0–30.2 FPS`, `0` `[PATH]` lines, `0` errors/desyncs/timeouts/waits >50 ms, clean transition into 3D flythrough.
+
 ### 2026-12-30 — `r19-deko3d-freeze-fix` (Random Mid-Race Freeze & Multi-Core ARM64 Race Fixes)
 - **Forensic analysis of Switch hardware capture** (`2026123004592500-542F03566F62152524680D078376F64B.mp4`, Atlanta night race, 720p handheld 384 MHz):
   - Froze cleanly between `0:44:73` and `0:45:14`: `GPU 78% → 0%`, Core 0 `64% → 4–7%` (sleeping/polling, NOT 100% spin and NOT dead), Core 1 `39% → 1%`, Core 2 `28% → 20–22%`, RAM `3.61 → 0.87 GB/s`.

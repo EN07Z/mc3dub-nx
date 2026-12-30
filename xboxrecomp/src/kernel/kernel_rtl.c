@@ -187,7 +187,7 @@ ULONG __stdcall xbox_RtlCompareMemoryUlong(PVOID Source, ULONG Length, ULONG Pat
  * because a title can perfectly well use a statically zeroed one it never
  * announced.
  */
-#define XBOX_CS_TABLE_SIZE 4096
+#define XBOX_CS_TABLE_SIZE 65536u      /* power of two */
 
 typedef struct {
     uintptr_t        key;        /* guest critical section; 0 means free */
@@ -205,20 +205,22 @@ typedef struct {
     volatile long          depth;
 } XBOX_CS_SLOT;
 
-static XBOX_CS_SLOT g_cs_table[XBOX_CS_TABLE_SIZE];
+static XBOX_CS_SLOT *g_cs_table;
+static SRWLOCK      g_cs_table_lock = SRWLOCK_INIT;
+static volatile int g_cs_table_full;
+static volatile uint32_t g_cs_table_used;
 
 /* The slot a shadow lock lives in, or NULL if it is not one of ours --
  * RECOMP_CS_MODE=single hands out a lock that belongs to no slot. */
 static XBOX_CS_SLOT* xbox_cs_slot_of(CRITICAL_SECTION* cs)
 {
+    XBOX_CS_SLOT *tbl = __atomic_load_n(&g_cs_table, __ATOMIC_ACQUIRE);
     char* p = (char*)cs;
-    if (p < (char*)&g_cs_table[0]
-            || p >= (char*)&g_cs_table[XBOX_CS_TABLE_SIZE])
+    if (!tbl || p < (char*)&tbl[0]
+            || p >= (char*)&tbl[XBOX_CS_TABLE_SIZE])
         return NULL;
     return (XBOX_CS_SLOT*)(p - offsetof(XBOX_CS_SLOT, cs));
 }
-static SRWLOCK      g_cs_table_lock = SRWLOCK_INIT;
-static int          g_cs_table_full;
 
 /* RECOMP_CS_MODE=single puts every guest critical section behind one recursive
  * lock.
@@ -263,40 +265,59 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
     }
     uintptr_t key = (uintptr_t)guest;
     CRITICAL_SECTION* found = NULL;
+    XBOX_CS_SLOT *tbl;
+    const size_t mask = XBOX_CS_TABLE_SIZE - 1u;
     size_t home, i;
 
     if (!key)
         return NULL;
-    home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE);
+
+    tbl = __atomic_load_n(&g_cs_table, __ATOMIC_ACQUIRE);
+    if (!tbl) {
+        AcquireSRWLockExclusive(&g_cs_table_lock);
+        tbl = g_cs_table;
+        if (!tbl) {
+            tbl = (XBOX_CS_SLOT *)calloc(XBOX_CS_TABLE_SIZE, sizeof(XBOX_CS_SLOT));
+            __atomic_store_n(&g_cs_table, tbl, __ATOMIC_RELEASE);
+        }
+        ReleaseSRWLockExclusive(&g_cs_table_lock);
+        if (!tbl)
+            return NULL;
+    }
+
+    home = (size_t)((((uint64_t)(key >> 2) * 2654435761ull) >> 16) & mask);
 
     /* Lock-free acquire lookup first: entries are never deleted or moved once
      * slot->key is published with release semantics, so the hot path (~15k/s
      * RtlEnter/LeaveCriticalSection calls) avoids acquiring g_cs_table_lock. */
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
-        XBOX_CS_SLOT* slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
+        XBOX_CS_SLOT* slot = &tbl[(home + i) & mask];
         uintptr_t sk = __atomic_load_n(&slot->key, __ATOMIC_ACQUIRE);
         if (sk == key) return &slot->cs;
         if (sk == 0) break;
     }
 
+    if (__atomic_load_n(&g_cs_table_full, __ATOMIC_ACQUIRE))
+        return NULL;
+
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
-        XBOX_CS_SLOT* slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
+        XBOX_CS_SLOT* slot = &tbl[(home + i) & mask];
         if (slot->key == key) { found = &slot->cs; break; }
         if (slot->key == 0) {
             InitializeCriticalSection(&slot->cs);
             __atomic_store_n(&slot->key, key, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_cs_table_used, 1u, __ATOMIC_RELAXED);
             found = &slot->cs;
             break;
         }
     }
     ReleaseSRWLockExclusive(&g_cs_table_lock);
 
-    if (!found && !g_cs_table_full) {
-        g_cs_table_full = 1;
+    if (!found && !__atomic_exchange_n(&g_cs_table_full, 1, __ATOMIC_RELEASE)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_RTL,
-                 "critical-section table full at %d entries; further locks "
-                 "are unprotected", XBOX_CS_TABLE_SIZE);
+                 "critical-section table full at %u entries; further locks "
+                 "are unprotected", (unsigned)XBOX_CS_TABLE_SIZE);
     }
     return found;
 }

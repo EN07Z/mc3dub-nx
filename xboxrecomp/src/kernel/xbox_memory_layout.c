@@ -3378,34 +3378,64 @@ static uint32_t g_heap_next = XBOX_HEAP_BASE;
 
 static int g_heap_alloc_count = 0;
 
-/* Block table backing xbox_HeapFree. A bump pointer alone never reclaims,
- * which is fine for a title that allocates once and fatal for a debug build
- * that churns. Flat array rather than an intrusive list: allocations come back
- * in bump order, so index order is address order and coalescing is a
- * neighbour check. */
+/* Block table backing xbox_HeapFree. Strictly address-ordered with zero empty
+ * holes: merged entries are compacted out and freed top blocks are reclaimed
+ * back into g_heap_next so long-running sessions stay O(log N) on free/query
+ * and avoid accumulating 65,536 dead slots. */
 #define XBOX_HEAP_MAX_BLOCKS 65536
 static struct { uint32_t addr; uint32_t size; uint8_t free; }
     g_heap_blocks[XBOX_HEAP_MAX_BLOCKS];
 static int g_heap_block_count = 0;
+static int g_heap_free_count = 0;
+static int g_heap_first_free = 0;
 /* Guest threads (DirectSound, CRI's movie threads, the game) allocate at
  * once; the table was unguarded. */
 static SRWLOCK g_heap_lock = SRWLOCK_INIT;
 
-/* Insert a free block at index `at`, keeping address order. Reuses an empty
- * slot (size 0, left behind by coalescing) when one is already there. */
-static int heap_insert_free(int at, uint32_t addr, uint32_t size)
+static int heap_insert(int at, uint32_t addr, uint32_t size, int is_free)
 {
-    if (!(at < g_heap_block_count && g_heap_blocks[at].size == 0)) {
-        if (g_heap_block_count >= XBOX_HEAP_MAX_BLOCKS)
-            return 0;
-        memmove(&g_heap_blocks[at + 1], &g_heap_blocks[at],
-                (size_t)(g_heap_block_count - at) * sizeof g_heap_blocks[0]);
-        g_heap_block_count++;
-    }
+    if (g_heap_block_count >= XBOX_HEAP_MAX_BLOCKS)
+        return 0;
+    memmove(&g_heap_blocks[at + 1], &g_heap_blocks[at],
+            (size_t)(g_heap_block_count - at) * sizeof g_heap_blocks[0]);
     g_heap_blocks[at].addr = addr;
     g_heap_blocks[at].size = size;
-    g_heap_blocks[at].free = 1;
+    g_heap_blocks[at].free = (uint8_t)is_free;
+    g_heap_block_count++;
+    if (is_free) {
+        g_heap_free_count++;
+        if (at < g_heap_first_free)
+            g_heap_first_free = at;
+    } else if (at <= g_heap_first_free) {
+        g_heap_first_free++;
+    }
     return 1;
+}
+
+static void heap_remove(int at)
+{
+    if (g_heap_blocks[at].free)
+        g_heap_free_count--;
+    memmove(&g_heap_blocks[at], &g_heap_blocks[at + 1],
+            (size_t)(g_heap_block_count - at - 1) * sizeof g_heap_blocks[0]);
+    g_heap_block_count--;
+    if (at < g_heap_first_free)
+        g_heap_first_free--;
+    if (g_heap_first_free > g_heap_block_count)
+        g_heap_first_free = g_heap_block_count;
+}
+
+/* Index of the heap block starting at addr, or -1. */
+static int heap_find(uint32_t addr)
+{
+    int lo = 0, hi = g_heap_block_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (g_heap_blocks[mid].addr == addr) return mid;
+        if (g_heap_blocks[mid].addr < addr) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
 }
 
 /*
@@ -3569,6 +3599,8 @@ static uint32_t g_contig_start = XBOX_CONTIG_BASE;
 static struct { uint32_t addr, size; uint8_t free; }
     g_contig_blocks[XBOX_CONTIG_MAX_BLOCKS];
 static int g_contig_count;
+static int g_contig_free_count;
+static int g_contig_first_free;
 static SRWLOCK g_contig_lock = SRWLOCK_INIT;
 
 static int contig_insert(int at, uint32_t addr, uint32_t size, int is_free)
@@ -3581,14 +3613,27 @@ static int contig_insert(int at, uint32_t addr, uint32_t size, int is_free)
     g_contig_blocks[at].size = size;
     g_contig_blocks[at].free = (uint8_t)is_free;
     g_contig_count++;
+    if (is_free) {
+        g_contig_free_count++;
+        if (at < g_contig_first_free)
+            g_contig_first_free = at;
+    } else if (at <= g_contig_first_free) {
+        g_contig_first_free++;
+    }
     return 1;
 }
 
 static void contig_remove(int at)
 {
+    if (g_contig_blocks[at].free)
+        g_contig_free_count--;
     memmove(&g_contig_blocks[at], &g_contig_blocks[at + 1],
             (size_t)(g_contig_count - at - 1) * sizeof g_contig_blocks[0]);
     g_contig_count--;
+    if (at < g_contig_first_free)
+        g_contig_first_free--;
+    if (g_contig_first_free > g_contig_count)
+        g_contig_first_free = g_contig_count;
 }
 
 /* Index of the block starting at addr, or -1. */
@@ -3619,6 +3664,9 @@ static int contig_carve(int i, uint32_t start, uint32_t size)
     } else {
         g_contig_blocks[i].size = size;
         g_contig_blocks[i].free = 0;
+        g_contig_free_count--;
+        if (i == g_contig_first_free)
+            g_contig_first_free = i + 1;
     }
     if (back)
         contig_insert(i + 1, start + size, back, 1);
@@ -3640,18 +3688,25 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
         g_contig_next = g_contig_hwm = g_contig_start;
     }
 
-    /* First fit among freed blocks. */
-    for (i = 0; i < g_contig_count; i++) {
-        uint32_t a, start;
-        if (!g_contig_blocks[i].free || g_contig_blocks[i].size < size)
-            continue;
-        a = g_contig_blocks[i].addr;
-        start = (a + alignment - 1) & ~(alignment - 1);
-        if ((uint64_t)start + size > (uint64_t)a + g_contig_blocks[i].size)
-            continue;
-        if (contig_carve(i, start, size))
-            result = start;
-        break;
+    /* First fit among freed blocks (skipping the allocated prefix). */
+    if (g_contig_free_count > 0) {
+        for (i = g_contig_first_free; i < g_contig_count; i++) {
+            uint32_t a, start;
+            if (!g_contig_blocks[i].free) {
+                if (i == g_contig_first_free)
+                    g_contig_first_free = i + 1;
+                continue;
+            }
+            if (g_contig_blocks[i].size < size)
+                continue;
+            a = g_contig_blocks[i].addr;
+            start = (a + alignment - 1) & ~(alignment - 1);
+            if ((uint64_t)start + size > (uint64_t)a + g_contig_blocks[i].size)
+                continue;
+            if (contig_carve(i, start, size))
+                result = start;
+            break;
+        }
     }
 
     if (!result) {
@@ -3714,6 +3769,9 @@ int xbox_ContiguousFree(uint32_t va)
         return 0;
     }
     g_contig_blocks[i].free = 1;
+    g_contig_free_count++;
+    if (i < g_contig_first_free)
+        g_contig_first_free = i;
     if (i + 1 < g_contig_count && g_contig_blocks[i + 1].free) {
         g_contig_blocks[i].size += g_contig_blocks[i + 1].size;
         contig_remove(i + 1);
@@ -3725,7 +3783,7 @@ int xbox_ContiguousFree(uint32_t va)
     }
     if (i == g_contig_count - 1) {           /* the top block: give it back */
         g_contig_next = g_contig_blocks[i].addr;
-        g_contig_count--;
+        contig_remove(i);
     }
     {
         static unsigned frees;
@@ -3814,81 +3872,100 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
      * froze the game). The aligned piece is carved out; what is left in front
      * and behind stays free. */
     size = (size + 15) & ~15u;
-    for (int i = 0; i < g_heap_block_count; i++) {
-        uint32_t a, start, end, front, back;
-        if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size) {
-            continue;
+    if (g_heap_free_count > 0) {
+        for (int i = g_heap_first_free; i < g_heap_block_count; i++) {
+            uint32_t a, start, end, front, back;
+            if (!g_heap_blocks[i].free) {
+                if (i == g_heap_first_free)
+                    g_heap_first_free = i + 1;
+                continue;
+            }
+            if (g_heap_blocks[i].size < size) {
+                continue;
+            }
+            a = g_heap_blocks[i].addr;
+            start = (a + alignment - 1) & ~(alignment - 1);
+            end = a + g_heap_blocks[i].size;
+            if (start + size > end || start + size < start) {
+                continue;   /* not enough room once aligned */
+            }
+            front = start - a;
+            back = end - (start + size);
+            if ((front != 0) + (back != 0) > XBOX_HEAP_MAX_BLOCKS - g_heap_block_count)
+                continue;   /* table full: leave this block alone */
+            if (front) {
+                g_heap_blocks[i].size = front;
+                heap_insert(++i, start, size, 0);
+            } else {
+                g_heap_blocks[i].size = size;
+                g_heap_blocks[i].free = 0;
+                g_heap_free_count--;
+                if (i == g_heap_first_free)
+                    g_heap_first_free = i + 1;
+            }
+            if (back)
+                heap_insert(i + 1, start + size, back, 1);
+            memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
+            return start;
         }
-        a = g_heap_blocks[i].addr;
-        start = (a + alignment - 1) & ~(alignment - 1);
-        end = a + g_heap_blocks[i].size;
-        if (start + size > end || start + size < start) {
-            continue;   /* not enough room once aligned */
-        }
-        front = start - a;
-        back = end - (start + size);
-        if (front && !heap_insert_free(i, a, front))
-            continue;   /* table full: leave this block alone */
-        if (front)
-            i++;        /* the taken piece moved up one slot */
-        g_heap_blocks[i].addr = start;
-        g_heap_blocks[i].size = size;
-        g_heap_blocks[i].free = 0;
-        if (back && !heap_insert_free(i + 1, start + size, back))
-            g_heap_blocks[i].size += back;   /* table full: keep it attached */
-        memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
-        return start;
     }
 
     /* Align the next pointer */
-    result = (g_heap_next + alignment - 1) & ~(alignment - 1);
+    {
+        uint32_t gap_at = g_heap_next;
+        result = (g_heap_next + alignment - 1) & ~(alignment - 1);
 
-    if (result + size > XBOX_HEAP_TOP) {
-        fprintf(stderr, "xbox_HeapAlloc: out of memory (requested %u, used %u/%u)\n",
-                size, g_heap_next - XBOX_HEAP_BASE,
-                (unsigned)(XBOX_HEAP_TOP - XBOX_HEAP_BASE));
-        /* Who ate the heap? Group live blocks by size -- an exhausted heap is
-         * nearly always one request size repeated, and the count names it. */
-        {
-            static int dumped = 0;
-            static struct { uint32_t size; int n; } hist[256];
-            if (!dumped) {
-                int used = 0;
-                dumped = 1;
-                for (int i = 0; i < g_heap_block_count; i++) {
-                    int j = 0;
-                    if (g_heap_blocks[i].free || !g_heap_blocks[i].size) continue;
-                    while (j < used && hist[j].size != g_heap_blocks[i].size) j++;
-                    if (j == used) {
-                        if (used == 256) continue;   /* ponytail: 256 distinct sizes is plenty */
-                        hist[used].size = g_heap_blocks[i].size;
-                        hist[used++].n = 0;
+        if (result + size > XBOX_HEAP_TOP || result + size < result) {
+            fprintf(stderr, "xbox_HeapAlloc: out of memory (requested %u, used %u/%u)\n",
+                    size, g_heap_next - XBOX_HEAP_BASE,
+                    (unsigned)(XBOX_HEAP_TOP - XBOX_HEAP_BASE));
+            /* Who ate the heap? Group live blocks by size -- an exhausted heap is
+             * nearly always one request size repeated, and the count names it. */
+            {
+                static int dumped = 0;
+                static struct { uint32_t size; int n; } hist[256];
+                if (!dumped) {
+                    int used = 0;
+                    dumped = 1;
+                    for (int i = 0; i < g_heap_block_count; i++) {
+                        int j = 0;
+                        if (g_heap_blocks[i].free || !g_heap_blocks[i].size) continue;
+                        while (j < used && hist[j].size != g_heap_blocks[i].size) j++;
+                        if (j == used) {
+                            if (used == 256) continue;
+                            hist[used].size = g_heap_blocks[i].size;
+                            hist[used++].n = 0;
+                        }
+                        hist[j].n++;
                     }
-                    hist[j].n++;
+                    for (int j = 0; j < used; j++) {
+                        if ((uint64_t)hist[j].n * hist[j].size < 1024 * 1024) continue;
+                        fprintf(stderr, "  [HEAP] %d live blocks of %u bytes (%u KB)\n",
+                                hist[j].n, hist[j].size,
+                                (unsigned)((uint64_t)hist[j].n * hist[j].size / 1024));
+                    }
+                    fflush(stderr);
                 }
-                for (int j = 0; j < used; j++) {
-                    if ((uint64_t)hist[j].n * hist[j].size < 1024 * 1024) continue;
-                    fprintf(stderr, "  [HEAP] %d live blocks of %u bytes (%u KB)\n",
-                            hist[j].n, hist[j].size,
-                            (unsigned)((uint64_t)hist[j].n * hist[j].size / 1024));
-                }
-                fflush(stderr);
+            }
+            return 0;
+        }
+
+        if (result > gap_at && g_heap_block_count + 2 <= XBOX_HEAP_MAX_BLOCKS) {
+            if (g_heap_block_count > 0 && g_heap_blocks[g_heap_block_count - 1].free &&
+                g_heap_blocks[g_heap_block_count - 1].addr + g_heap_blocks[g_heap_block_count - 1].size == gap_at) {
+                g_heap_blocks[g_heap_block_count - 1].size += result - gap_at;
+            } else {
+                heap_insert(g_heap_block_count, gap_at, result - gap_at, 1);
             }
         }
-        return 0;
+        g_heap_next = result + size;
     }
-
-    g_heap_next = result + size;
 
     /* Zero-fill the allocated block (Xbox memory is always zeroed) */
     memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
 
-    if (g_heap_block_count < XBOX_HEAP_MAX_BLOCKS) {
-        g_heap_blocks[g_heap_block_count].addr = result;
-        g_heap_blocks[g_heap_block_count].size = size;
-        g_heap_blocks[g_heap_block_count].free = 0;
-        g_heap_block_count++;
-    }
+    if (g_heap_block_count < XBOX_HEAP_MAX_BLOCKS)
+        heap_insert(g_heap_block_count, result, size, 0);
 
     g_heap_alloc_count++;
     /* Rate-limited: a debug title makes thousands of these and the log is a
@@ -3919,18 +3996,21 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
  */
 uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
 {
-    int i;
+    int lo = 0, hi;
     uint32_t r = 0;
 
     if (!xbox_va)
         return 0;
     AcquireSRWLockShared(&g_heap_lock);
-    for (i = 0; i < g_heap_block_count; i++) {
-        if (g_heap_blocks[i].free)
-            continue;
-        if (xbox_va >= g_heap_blocks[i].addr &&
-            xbox_va <  g_heap_blocks[i].addr + g_heap_blocks[i].size) {
-            r = g_heap_blocks[i].size - (xbox_va - g_heap_blocks[i].addr);
+    hi = g_heap_block_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        uint32_t a = g_heap_blocks[mid].addr;
+        if (xbox_va < a) hi = mid - 1;
+        else if (xbox_va - a >= g_heap_blocks[mid].size) lo = mid + 1;
+        else {
+            if (!g_heap_blocks[mid].free)
+                r = g_heap_blocks[mid].size - (xbox_va - a);
             break;
         }
     }
@@ -3941,6 +4021,7 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
 void xbox_HeapFree(uint32_t xbox_va)
 {
     static int frees = 0, matched = 0;
+    int i;
 
     if (!xbox_va) {
         return;
@@ -3952,40 +4033,38 @@ void xbox_HeapFree(uint32_t xbox_va)
                 frees, xbox_va, g_heap_block_count);
         fflush(stderr);
     }
-    for (int i = 0; i < g_heap_block_count; i++) {
-        if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
-            continue;
-        }
-        g_heap_blocks[i].free = 1;
-        if (++matched % 512 == 0) {
-            fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
-                    frees, matched, g_heap_block_count);
-            fflush(stderr);
-        }
-
-        /* Coalesce with neighbours. Index order is address order, and
-         * adjacency is a simple end==start test -- stepping over the empty
-         * slots (size 0) earlier merges left behind, which used to stop a
-         * merge dead. Keeps large requests satisfiable after small churn. */
-        {
-            int n = i + 1, p = i - 1;
-            while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
-            while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-            if (n < g_heap_block_count && g_heap_blocks[n].free &&
-                g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
-                g_heap_blocks[i].size += g_heap_blocks[n].size;
-                g_heap_blocks[n].size = 0;
-                g_heap_blocks[n].addr = 0;
-            }
-            if (p >= 0 && g_heap_blocks[p].free &&
-                g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
-                g_heap_blocks[p].size += g_heap_blocks[i].size;
-                g_heap_blocks[i].size = 0;
-                g_heap_blocks[i].addr = 0;
-            }
-        }
+    i = heap_find(xbox_va);
+    if (i < 0 || g_heap_blocks[i].free) {
         ReleaseSRWLockExclusive(&g_heap_lock);
         return;
+    }
+    g_heap_blocks[i].free = 1;
+    g_heap_free_count++;
+    if (i < g_heap_first_free)
+        g_heap_first_free = i;
+    if (++matched % 512 == 0) {
+        fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
+                frees, matched, g_heap_block_count);
+        fflush(stderr);
+    }
+
+    /* Coalesce with right and left neighbours and compact out merged slots so
+     * g_heap_blocks stays strictly sorted with zero empty holes. */
+    if (i + 1 < g_heap_block_count && g_heap_blocks[i + 1].free &&
+        g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[i + 1].addr) {
+        g_heap_blocks[i].size += g_heap_blocks[i + 1].size;
+        heap_remove(i + 1);
+    }
+    if (i > 0 && g_heap_blocks[i - 1].free &&
+        g_heap_blocks[i - 1].addr + g_heap_blocks[i - 1].size == g_heap_blocks[i].addr) {
+        g_heap_blocks[i - 1].size += g_heap_blocks[i].size;
+        heap_remove(i);
+        i--;
+    }
+    if (i == g_heap_block_count - 1 &&
+        g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_next) {
+        g_heap_next = g_heap_blocks[i].addr;
+        heap_remove(i);
     }
     ReleaseSRWLockExclusive(&g_heap_lock);
 }

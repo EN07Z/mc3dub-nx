@@ -140,39 +140,37 @@ void dk_img_pool_free(DkImgPool *p, uint32_t off, uint32_t sz)
     if (sz > p->size - off)
         sz = p->size - off;
 
+    /* Absorb all adjacent left/right free blocks so bridging frees never leave
+     * fragmented pairs in free_list over multi-hour sessions. */
+    for (;;) {
+        int merged = 0;
+        for (i = 0; i < p->free_count; i++) {
+            DkImgFreeBlk *b = &p->free_list[i];
+            if (b->off + b->size == off) {
+                off = b->off;
+                sz += b->size;
+                p->free_bytes -= b->size;
+                p->free_list[i] = p->free_list[--p->free_count];
+                merged = 1;
+                break;
+            }
+            if (off + sz == b->off) {
+                sz += b->size;
+                p->free_bytes -= b->size;
+                p->free_list[i] = p->free_list[--p->free_count];
+                merged = 1;
+                break;
+            }
+        }
+        if (!merged)
+            break;
+    }
+
     if (off + sz == p->off) {
         p->off = off;
-        for (;;) {
-            int merged = 0;
-            for (i = 0; i < p->free_count; i++) {
-                if (p->free_list[i].off + p->free_list[i].size == p->off) {
-                    p->off = p->free_list[i].off;
-                    p->free_bytes -= p->free_list[i].size;
-                    p->free_list[i] = p->free_list[--p->free_count];
-                    merged = 1;
-                    break;
-                }
-            }
-            if (!merged)
-                break;
-        }
         return;
     }
 
-    for (i = 0; i < p->free_count; i++) {
-        DkImgFreeBlk *b = &p->free_list[i];
-        if (b->off + b->size == off) {
-            b->size += sz;
-            p->free_bytes += sz;
-            return;
-        }
-        if (off + sz == b->off) {
-            b->off = off;
-            b->size += sz;
-            p->free_bytes += sz;
-            return;
-        }
-    }
     if (p->free_count < DK_IMG_MAX_FREE) {
         p->free_list[p->free_count].off = off;
         p->free_list[p->free_count].size = sz;

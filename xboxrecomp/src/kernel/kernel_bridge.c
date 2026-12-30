@@ -2128,16 +2128,12 @@ static void kdisp_init(void)
         Sleep(0);
 }
 
-/* A guest VA whose header reads as an event or semaphore, and which the
- * kernel has no host object for. The Size check is what keeps an arbitrary
- * pointer -- a handle token, a stale value -- from qualifying. */
-static int kdisp_is_guest(uint32_t va)
+/* Guest DISPATCHER_HEADER check (without shadow-table lookup). */
+static int kdisp_header_is_guest(uint32_t va)
 {
     uint8_t type, size;
 
     if (va < 0x10000 || va > XBOX_TOTAL_RAM - 0x14)
-        return 0;
-    if (ke_shadow_lookup(va))
         return 0;
     type = BRIDGE_MEM8(va);
     size = BRIDGE_MEM8(va + 2);
@@ -2146,6 +2142,18 @@ static int kdisp_is_guest(uint32_t va)
     if (type == KDISP_SEMAPHORE)
         return size == 5;
     return 0;
+}
+
+/* A guest VA whose header reads as an event or semaphore, and which the
+ * kernel has no host object for. The Size check is what keeps an arbitrary
+ * pointer -- a handle token, a stale value -- from qualifying. */
+static int kdisp_is_guest(uint32_t va)
+{
+    if (va < 0x10000 || va > XBOX_TOTAL_RAM - 0x14)
+        return 0;
+    if (ke_shadow_lookup(va))
+        return 0;
+    return kdisp_header_is_guest(va);
 }
 
 /* Take the object if it is signalled. Caller holds g_kdisp_cs. */
@@ -2276,11 +2284,11 @@ static void bridge_KeSetEvent(void)
     (void)increment;
     (void)wait;
 
-    if (kdisp_is_guest(guest_va)) {
+    h = ke_shadow_lookup(guest_va);
+    if (!h && kdisp_header_is_guest(guest_va)) {
         g_eax = (uint32_t)kdisp_signal(guest_va, 0, 1);
         return;
     }
-    h = ke_shadow_lookup(guest_va);
     if (!h)
         h = bridge_resolve_handle(guest_va);
     if (h)
@@ -2299,7 +2307,8 @@ static void bridge_KeWaitForSingleObject(void)
     uint32_t timeout_ptr = STACK_ARG(4);
     HANDLE h;
 
-    if (kdisp_is_guest(object)) {
+    h = ke_shadow_lookup(object);
+    if (!h && kdisp_header_is_guest(object)) {
         HANDLE none = NULL;
         int d = bridge_block_begin();
         (void)wait_reason; (void)wait_mode; (void)alertable;
@@ -2308,7 +2317,6 @@ static void bridge_KeWaitForSingleObject(void)
         bridge_block_end(d);
         return;
     }
-    h = ke_shadow_lookup(object);
     if (!h)
         h = bridge_resolve_handle(object);
 
@@ -2972,10 +2980,19 @@ static LONG g_dpc_head, g_dpc_tail;
  * publishes an entry before its tail on AArch64. */
 static volatile LONG g_dpc_lock;
 
+static inline void bridge_spin_yield(void)
+{
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
+
 static void dpc_lock(void)
 {
     while (InterlockedCompareExchange(&g_dpc_lock, 1, 0) != 0)
-        ;
+        bridge_spin_yield();
 }
 
 static void dpc_unlock(void)
@@ -3831,14 +3848,15 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
  */
 #define BRIDGE_HANDLE_TAG  0x48000000u
 #define BRIDGE_HANDLE_MASK 0x00FFFFFFu
-#define BRIDGE_HANDLE_MAX  16384
+#define BRIDGE_HANDLE_MAX  16384u
 static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
+static uint32_t s_handle_hwm;
 static volatile LONG s_handle_lock;
 
 static inline void handle_table_lock(void)
 {
     while (InterlockedCompareExchange(&s_handle_lock, 1, 0) != 0)
-        ;
+        bridge_spin_yield();
 }
 
 static inline void handle_table_unlock(void)
@@ -3866,21 +3884,27 @@ static inline void handle_slot_store(uint32_t i, HANDLE h)
 
 static uint32_t bridge_handle_token(HANDLE h)
 {
-    int i;
+    uint32_t i, first_free = 0, limit;
     if (!h || h == INVALID_HANDLE_VALUE) return 0;
     handle_table_lock();
-    for (i = 1; i < BRIDGE_HANDLE_MAX; i++) {
-        if (s_handle_table[i] == h) {
+    limit = s_handle_hwm;
+    for (i = 1u; i <= limit; i++) {
+        HANDLE cur = s_handle_table[i];
+        if (cur == h) {
             handle_table_unlock();
-            return BRIDGE_HANDLE_TAG | (uint32_t)i;
+            return BRIDGE_HANDLE_TAG | i;
         }
+        if (!cur && !first_free)
+            first_free = i;
     }
-    for (i = 1; i < BRIDGE_HANDLE_MAX; i++) {
-        if (s_handle_table[i] == NULL) {
-            handle_slot_store((uint32_t)i, h);
-            handle_table_unlock();
-            return BRIDGE_HANDLE_TAG | (uint32_t)i;
-        }
+    if (!first_free && limit + 1u < BRIDGE_HANDLE_MAX)
+        first_free = limit + 1u;
+    if (first_free) {
+        handle_slot_store(first_free, h);
+        if (first_free > s_handle_hwm)
+            s_handle_hwm = first_free;
+        handle_table_unlock();
+        return BRIDGE_HANDLE_TAG | first_free;
     }
     handle_table_unlock();
     fprintf(stderr, "  [BRIDGE] handle table full\n");
@@ -3944,6 +3968,10 @@ static HANDLE bridge_take_handle(uint32_t token)
             handle_table_lock();
             h = s_handle_table[i];
             handle_slot_store(i, NULL);
+            if (i == s_handle_hwm) {
+                while (s_handle_hwm > 0 && s_handle_table[s_handle_hwm] == NULL)
+                    s_handle_hwm--;
+            }
             handle_table_unlock();
             return h;
         }
@@ -5617,11 +5645,15 @@ static void bridge_KeWaitForMultipleObjects(void)
 
         for (i = 0; i < count; i++) {
             uint32_t obj = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
-            vas[i] = kdisp_is_guest(obj) ? obj : 0;
-            any_guest |= vas[i] != 0;
-            handles[i] = vas[i] ? NULL : ke_shadow_lookup(obj);
-            if (!vas[i] && !handles[i])
-                handles[i] = bridge_resolve_handle(obj);
+            HANDLE sh = ke_shadow_lookup(obj);
+            if (!sh && kdisp_header_is_guest(obj)) {
+                vas[i] = obj;
+                handles[i] = NULL;
+                any_guest = 1;
+            } else {
+                vas[i] = 0;
+                handles[i] = sh ? sh : bridge_resolve_handle(obj);
+            }
         }
         if (any_guest) {
             g_eax = (uint32_t)kdisp_wait(count, vas, handles, wait_type == 0,
@@ -7186,28 +7218,44 @@ static void bridge_RtlCaptureStackBackTrace(void)
 }
 
 
-/* --- Ke Object Shadow Table --- */
-#define KE_SHADOW_SIZE 4096
-typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use; } KE_SHADOW_SLOT;
+/* --- Ke Object Shadow Table ---
+ * Power-of-two open-addressed hash table with backward-shift deletion
+ * (Knuth Algorithm R) and an atomic live-entry counter so misses and empty
+ * lookups are O(1) instead of scanning 4,096 slots under g_ke_shadow_cs. */
+#define KE_SHADOW_SIZE 8192u
+typedef struct { uint32_t guest_va; HANDLE host_handle; } KE_SHADOW_SLOT;
 static KE_SHADOW_SLOT g_ke_shadow[KE_SHADOW_SIZE];
 static CRITICAL_SECTION g_ke_shadow_cs;
-static int g_ke_shadow_init;
+static volatile LONG g_ke_shadow_state;   /* 0 = uninit, 1 = busy, 2 = ready */
+static volatile uint32_t g_ke_shadow_count;
 
 static void ke_shadow_init(void)
 {
-    if (g_ke_shadow_init)
+    if (InterlockedCompareExchange(&g_ke_shadow_state, 2, 2) == 2)
         return;
-    InitializeCriticalSection(&g_ke_shadow_cs);
-    /* Wipe any stale pointers from a prior lifecycle (defensive). */
-    memset(g_ke_shadow, 0, sizeof(g_ke_shadow));
-    g_ke_shadow_init = 1;
+    if (InterlockedCompareExchange(&g_ke_shadow_state, 1, 0) == 0) {
+        InitializeCriticalSection(&g_ke_shadow_cs);
+        memset(g_ke_shadow, 0, sizeof(g_ke_shadow));
+        InterlockedExchange(&g_ke_shadow_state, 2);
+    }
+    while (InterlockedCompareExchange(&g_ke_shadow_state, 2, 2) != 2)
+        Sleep(0);
+}
+
+static inline uint32_t ke_shadow_hash(uint32_t va)
+{
+    return (uint32_t)((((uint64_t)(va >> 2) * 2654435761ull) >> 19)
+                      & (KE_SHADOW_SIZE - 1u));
 }
 
 /* Insert a mapping guest_va -> host HANDLE. Replaces any prior mapping for
- * the same guest_va (closing the old handle and inserting the new one). */
+ * the same guest_va (closing the old handle outside the lock). */
 static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
 {
-    uint32_t i;
+    const uint32_t mask = KE_SHADOW_SIZE - 1u;
+    uint32_t i, n;
+    HANDLE old_handle = NULL;
+    int inserted = 0;
 
     if (!guest_va || !host)
         return;
@@ -7215,51 +7263,62 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-
-    /* Reuse an existing slot for this VA, if present. */
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
+    i = ke_shadow_hash(guest_va);
+    for (n = 0; n < KE_SHADOW_SIZE; n++, i = (i + 1u) & mask) {
+        if (g_ke_shadow[i].guest_va == guest_va) {
             if (g_ke_shadow[i].host_handle && g_ke_shadow[i].host_handle != host)
-                CloseHandle(g_ke_shadow[i].host_handle);
+                old_handle = g_ke_shadow[i].host_handle;
             g_ke_shadow[i].host_handle = host;
-            LeaveCriticalSection(&g_ke_shadow_cs);
-            return;
+            inserted = 1;
+            break;
         }
-    }
-
-    /* Otherwise find a free slot. */
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (!g_ke_shadow[i].in_use) {
-            g_ke_shadow[i].in_use      = 1;
+        if (g_ke_shadow[i].guest_va == 0) {
             g_ke_shadow[i].guest_va    = guest_va;
             g_ke_shadow[i].host_handle = host;
-            LeaveCriticalSection(&g_ke_shadow_cs);
-            return;
+#if defined(_MSC_VER)
+            InterlockedIncrement((volatile LONG *)&g_ke_shadow_count);
+#else
+            __atomic_add_fetch(&g_ke_shadow_count, 1u, __ATOMIC_RELEASE);
+#endif
+            inserted = 1;
+            break;
         }
     }
-
-    /* Table full -- log and drop the new object. The caller's subsequent
-     * waits will fall back to XBOX_TO_NATIVE and fail gracefully. */
-    fprintf(stderr, "  [KERNEL] Ke shadow table full; dropping VA 0x%08X\n",
-            guest_va);
     LeaveCriticalSection(&g_ke_shadow_cs);
-    CloseHandle(host);
+
+    if (old_handle)
+        CloseHandle(old_handle);
+    if (!inserted) {
+        fprintf(stderr, "  [KERNEL] Ke shadow table full; dropping VA 0x%08X\n",
+                guest_va);
+        CloseHandle(host);
+    }
 }
 
 /* Look up the host HANDLE for a guest object VA. Returns NULL if not found. */
 static HANDLE ke_shadow_lookup(uint32_t guest_va)
 {
-    uint32_t i;
+    const uint32_t mask = KE_SHADOW_SIZE - 1u;
+    uint32_t i, n;
     HANDLE h = NULL;
 
-    if (!guest_va)
+    if (!guest_va || (guest_va & 0xFF000000u) == BRIDGE_HANDLE_TAG)
         return NULL;
+#if defined(_MSC_VER)
+    if (InterlockedCompareExchange((volatile LONG *)&g_ke_shadow_count, 0, 0) == 0)
+        return NULL;
+#else
+    if (__atomic_load_n(&g_ke_shadow_count, __ATOMIC_ACQUIRE) == 0u)
+        return NULL;
+#endif
 
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
+    i = ke_shadow_hash(guest_va);
+    for (n = 0; n < KE_SHADOW_SIZE && g_ke_shadow[i].guest_va != 0;
+         n++, i = (i + 1u) & mask) {
+        if (g_ke_shadow[i].guest_va == guest_va) {
             h = g_ke_shadow[i].host_handle;
             break;
         }
@@ -7269,27 +7328,61 @@ static HANDLE ke_shadow_lookup(uint32_t guest_va)
 }
 
 /* Remove (and close) the mapping for a guest object VA. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static void ke_shadow_remove(uint32_t guest_va)
 {
-    uint32_t i;
+    const uint32_t mask = KE_SHADOW_SIZE - 1u;
+    uint32_t i, n;
+    HANDLE old_handle = NULL;
 
     if (!guest_va)
         return;
+#if defined(_MSC_VER)
+    if (InterlockedCompareExchange((volatile LONG *)&g_ke_shadow_count, 0, 0) == 0)
+        return;
+#else
+    if (__atomic_load_n(&g_ke_shadow_count, __ATOMIC_ACQUIRE) == 0u)
+        return;
+#endif
 
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
-            if (g_ke_shadow[i].host_handle)
-                CloseHandle(g_ke_shadow[i].host_handle);
-            g_ke_shadow[i].in_use      = 0;
-            g_ke_shadow[i].guest_va    = 0;
-            g_ke_shadow[i].host_handle = NULL;
+    i = ke_shadow_hash(guest_va);
+    for (n = 0; n < KE_SHADOW_SIZE && g_ke_shadow[i].guest_va != 0;
+         n++, i = (i + 1u) & mask) {
+        if (g_ke_shadow[i].guest_va == guest_va) {
+            uint32_t hole = i, j = i, steps;
+            old_handle = g_ke_shadow[hole].host_handle;
+            g_ke_shadow[hole].guest_va    = 0;
+            g_ke_shadow[hole].host_handle = NULL;
+            for (steps = 0; steps < mask; steps++) {
+                uint32_t cand_va, home;
+                j = (j + 1u) & mask;
+                cand_va = g_ke_shadow[j].guest_va;
+                if (cand_va == 0)
+                    break;
+                home = ke_shadow_hash(cand_va);
+                if (((hole - home) & mask) < ((j - home) & mask)) {
+                    g_ke_shadow[hole] = g_ke_shadow[j];
+                    g_ke_shadow[j].guest_va    = 0;
+                    g_ke_shadow[j].host_handle = NULL;
+                    hole = j;
+                }
+            }
+#if defined(_MSC_VER)
+            InterlockedDecrement((volatile LONG *)&g_ke_shadow_count);
+#else
+            __atomic_sub_fetch(&g_ke_shadow_count, 1u, __ATOMIC_RELEASE);
+#endif
             break;
         }
     }
     LeaveCriticalSection(&g_ke_shadow_cs);
+    if (old_handle)
+        CloseHandle(old_handle);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -8050,14 +8143,14 @@ static void bridge_KePulseEvent(void)
     (void)increment;
     (void)wait;
 
-    if (kdisp_is_guest(guest_va)) {
+    h = ke_shadow_lookup(guest_va);
+    if (!h && kdisp_header_is_guest(guest_va)) {
         /* Release whoever is waiting now, then leave it clear. */
         g_eax = (uint32_t)kdisp_signal(guest_va, 0, 1);
         Sleep(0);
         kdisp_reset(guest_va);
         return;
     }
-    h = ke_shadow_lookup(guest_va);
     if (h)
         PulseEvent(h);
 
@@ -8098,11 +8191,11 @@ static void bridge_KeReleaseSemaphore(void)
     (void)increment;
     (void)wait;
 
-    if (kdisp_is_guest(guest_va)) {
+    h = ke_shadow_lookup(guest_va);
+    if (!h && kdisp_header_is_guest(guest_va)) {
         g_eax = (uint32_t)kdisp_signal(guest_va, (int32_t)adjustment, 0);
         return;
     }
-    h = ke_shadow_lookup(guest_va);
     if (h)
         ReleaseSemaphore(h, (LONG)adjustment, NULL);
 
@@ -8115,11 +8208,11 @@ static void bridge_KeResetEvent(void)
     uint32_t guest_va = STACK_ARG(0);
     HANDLE h;
 
-    if (kdisp_is_guest(guest_va)) {
+    h = ke_shadow_lookup(guest_va);
+    if (!h && kdisp_header_is_guest(guest_va)) {
         g_eax = (uint32_t)kdisp_reset(guest_va);
         return;
     }
-    h = ke_shadow_lookup(guest_va);
     if (h)
         ResetEvent(h);
 

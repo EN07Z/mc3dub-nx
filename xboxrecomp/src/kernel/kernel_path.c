@@ -707,8 +707,17 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     }
 
     /* The request as the title made it; the [FILE] line after the open pairs
-     * with it, the same as on the Win32 backend. */
-    fprintf(stderr, "  [PATH] %s\n", xbox_path);
+     * with it, the same as on the Win32 backend. Suppressed under RECOMP_QUIET=1
+     * so long-running streaming sessions do not spam stderr / SD log writes. */
+    {
+        static int quiet = -1;
+        if (quiet < 0) {
+            const char *e = getenv("RECOMP_QUIET");
+            quiet = e && *e == '1';
+        }
+        if (!quiet)
+            fprintf(stderr, "  [PATH] %s\n", xbox_path);
+    }
 
     {
         int digit = xbox_partition_device_digit(xbox_path, 0);

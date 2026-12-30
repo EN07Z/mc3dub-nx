@@ -352,7 +352,7 @@ DWORD GetThreadId(HANDLE h)
 {
     w32_object *o;
 
-    if (h == PSEUDO_CURRENT_THREAD)
+    if (h == PSEUDO_CURRENT_THREAD || (t_self_obj && h == (HANDLE)t_self_obj))
         return GetCurrentThreadId();
     o = obj_from(h);
     return (o && o->kind == K_THREAD) ? o->tid : 0;
@@ -370,24 +370,29 @@ HANDLE GetCurrentProcess(void)  { return PSEUDO_CURRENT_PROCESS; }
  * Windows answers those with ERROR_INVALID_HANDLE; dereferencing them faults.
  * Every handle entry point resolves through obj_from(), which returns NULL for
  * anything not registered here, so a bad handle fails the way it does on
- * Windows instead of taking the process down. */
+ * Windows instead of taking the process down.
+ *
+ * Deletions use Knuth Algorithm R backward-shift compaction instead of
+ * tombstones: a long-running game opens and closes tens of thousands of file,
+ * event, and timer handles, and permanent tombstones eventually turned every
+ * lookup under s_reg_lock into a 65,536-slot scan across 512 KB of RAM. */
 #define W32_REG_SIZE 65536u            /* power of two */
-#define W32_REG_TOMB ((w32_object *)(uintptr_t)1)
 static w32_object     *s_reg[W32_REG_SIZE];
 static pthread_mutex_t s_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t reg_hash(const void *p)
 {
     uintptr_t v = (uintptr_t)p >> 4;
-    return (uint32_t)((v * 0x9E3779B97F4A7C15ull) >> 40) & (W32_REG_SIZE - 1);
+    return (uint32_t)((v * 0x9E3779B97F4A7C15ull) >> 40) & (W32_REG_SIZE - 1u);
 }
 
 static void reg_add(w32_object *o)
 {
+    const uint32_t mask = W32_REG_SIZE - 1u;
     uint32_t i = reg_hash(o), n;
     pthread_mutex_lock(&s_reg_lock);
-    for (n = 0; n < W32_REG_SIZE; n++, i = (i + 1) & (W32_REG_SIZE - 1)) {
-        if (!s_reg[i] || s_reg[i] == W32_REG_TOMB) {
+    for (n = 0; n < W32_REG_SIZE; n++, i = (i + 1u) & mask) {
+        if (!s_reg[i]) {
             s_reg[i] = o;
             break;
         }
@@ -397,12 +402,27 @@ static void reg_add(w32_object *o)
 
 static void reg_remove(w32_object *o)
 {
+    const uint32_t mask = W32_REG_SIZE - 1u;
     uint32_t i = reg_hash(o), n;
     pthread_mutex_lock(&s_reg_lock);
-    for (n = 0; n < W32_REG_SIZE && s_reg[i];
-         n++, i = (i + 1) & (W32_REG_SIZE - 1)) {
+    for (n = 0; n < W32_REG_SIZE && s_reg[i]; n++, i = (i + 1u) & mask) {
         if (s_reg[i] == o) {
-            s_reg[i] = W32_REG_TOMB;
+            uint32_t hole = i, j = i, steps;
+            s_reg[hole] = NULL;
+            for (steps = 0; steps < mask; steps++) {
+                w32_object *cand;
+                uint32_t home;
+                j = (j + 1u) & mask;
+                cand = s_reg[j];
+                if (!cand)
+                    break;
+                home = reg_hash(cand);
+                if (((hole - home) & mask) < ((j - home) & mask)) {
+                    s_reg[hole] = cand;
+                    s_reg[j] = NULL;
+                    hole = j;
+                }
+            }
             break;
         }
     }
@@ -411,15 +431,15 @@ static void reg_remove(w32_object *o)
 
 static w32_object *obj_from(HANDLE h)
 {
+    const uint32_t mask = W32_REG_SIZE - 1u;
     w32_object *o = (w32_object *)h, *hit = NULL;
     uint32_t i, n;
 
-    if (!o || o == W32_REG_TOMB || h == INVALID_HANDLE_VALUE)
+    if (!o || h == INVALID_HANDLE_VALUE)
         return NULL;
     i = reg_hash(o);
     pthread_mutex_lock(&s_reg_lock);
-    for (n = 0; n < W32_REG_SIZE && s_reg[i];
-         n++, i = (i + 1) & (W32_REG_SIZE - 1)) {
+    for (n = 0; n < W32_REG_SIZE && s_reg[i]; n++, i = (i + 1u) & mask) {
         if (s_reg[i] == o) {
             hit = o;
             break;
@@ -1277,9 +1297,16 @@ static void host_priority_apply(w32_object *o)
 #endif
 }
 
+static inline w32_object *thread_obj_from(HANDLE h)
+{
+    if (h == PSEUDO_CURRENT_THREAD || (t_self_obj && h == (HANDLE)t_self_obj))
+        return t_self_obj;
+    return obj_from(h);
+}
+
 BOOL SetThreadPriority(HANDLE h, int priority)
 {
-    w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : obj_from(h);
+    w32_object *o = thread_obj_from(h);
     if (o && o->kind == K_THREAD) {
         o->priority = priority;
         host_priority_apply(o);
@@ -1289,7 +1316,7 @@ BOOL SetThreadPriority(HANDLE h, int priority)
 
 int GetThreadPriority(HANDLE h)
 {
-    w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : obj_from(h);
+    w32_object *o = thread_obj_from(h);
     return (o && o->kind == K_THREAD) ? o->priority : THREAD_PRIORITY_NORMAL;
 }
 
@@ -1297,7 +1324,7 @@ VOID SwitchToThread(void) { sched_yield(); }
 
 DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
 {
-    w32_object *o = (thread == PSEUDO_CURRENT_THREAD) ? t_self_obj : obj_from(thread);
+    w32_object *o = thread_obj_from(thread);
     if (!o || o->kind != K_THREAD) return 0;
     pthread_mutex_lock(&o->lock);
     DWORD ok = 0;
