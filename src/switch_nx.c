@@ -389,8 +389,167 @@ void switch_boot(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Hardware display VSync relay (viGetDisplayVsyncEvent)               */
+/* ------------------------------------------------------------------ */
+
+static ViDisplay     s_vsync_disp;
+static Event         s_vsync_ev;
+static Thread        s_vsync_thread;
+static volatile int  s_vsync_stop;
+static int           s_vsync_started;
+static int           s_vsync_vi_inited;
+static volatile u32  s_vsync_seq;
+static volatile u64  s_vsync_last_tick;
+static volatile int  s_vsync_healthy;
+static void        (*s_vsync_wake_cb)(void);
+
+static void vsync_relay_main(void *arg)
+{
+    u64 prev_tick = 0;
+    int good_streak = 0;
+    (void)arg;
+
+    while (!__atomic_load_n(&s_vsync_stop, __ATOMIC_ACQUIRE)) {
+        Result rc = eventWait(&s_vsync_ev, 50000000ull); /* 50 ms watchdog */
+        if (__atomic_load_n(&s_vsync_stop, __ATOMIC_ACQUIRE))
+            break;
+        if (R_FAILED(rc)) {
+            good_streak = 0;
+            __atomic_store_n(&s_vsync_healthy, 0, __ATOMIC_RELEASE);
+            continue;
+        }
+        {
+            u64 now = armGetSystemTick();
+            u64 dt_us = prev_tick ? (armTicksToNs(now - prev_tick) / 1000ull) : 16667ull;
+            prev_tick = now;
+            /* Accept native ~50..75 Hz display refresh (60.00 Hz handheld,
+             * 59.94/60.00 Hz docked TV). Non-60 Hz overrides (e.g. FPSLocker
+             * 30/40/120 Hz) cleanly fall back to the monotonic 60 Hz clock. */
+            if (dt_us >= 13000ull && dt_us <= 21000ull) {
+                if (good_streak < 4)
+                    good_streak++;
+                __atomic_store_n(&s_vsync_last_tick, now, __ATOMIC_RELEASE);
+                if (good_streak >= 2) {
+                    __atomic_store_n(&s_vsync_healthy, 1, __ATOMIC_RELEASE);
+                    __atomic_fetch_add(&s_vsync_seq, 1u, __ATOMIC_RELEASE);
+                    if (s_vsync_wake_cb)
+                        s_vsync_wake_cb();
+                }
+            } else {
+                good_streak = 0;
+                __atomic_store_n(&s_vsync_healthy, 0, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+int switch_vsync_start(void (*wake_cb)(void))
+{
+    const char *e = getenv("RECOMP_NX_HW_VSYNC");
+    Result rc;
+
+    if (e && e[0] == '0') {
+        printf("[switch] hardware VSync lock disabled (RECOMP_NX_HW_VSYNC=0)\n");
+        return 0;
+    }
+    if (s_vsync_started)
+        return 1;
+
+    rc = viInitialize(ViServiceType_Default);
+    if (R_FAILED(rc)) {
+        printf("[switch] hw VSync: viInitialize failed (0x%X), using monotonic clock\n", rc);
+        return 0;
+    }
+    s_vsync_vi_inited = 1;
+
+    memset(&s_vsync_disp, 0, sizeof(s_vsync_disp));
+    rc = viOpenDefaultDisplay(&s_vsync_disp);
+    if (R_FAILED(rc)) {
+        /* libnx's __nx_win_init() already opened "Default" on this VI session
+         * (returning 0x1272 AlreadyOpened). Attach directly to the existing
+         * display ID (0 on Horizon/Ryujinx; probe 0..1) without closing it. */
+        Result ev_rc = rc;
+        u64 id;
+        for (id = 0; id < 2; id++) {
+            memset(&s_vsync_disp, 0, sizeof(s_vsync_disp));
+            s_vsync_disp.display_id = id;
+            s_vsync_disp.initialized = true;
+            ev_rc = viGetDisplayVsyncEvent(&s_vsync_disp, &s_vsync_ev);
+            if (R_SUCCEEDED(ev_rc))
+                break;
+        }
+        if (R_FAILED(ev_rc)) {
+            printf("[switch] hw VSync: open=0x%X ev=0x%X, using monotonic clock\n", rc, ev_rc);
+            viExit();
+            s_vsync_vi_inited = 0;
+            return 0;
+        }
+    } else {
+        rc = viGetDisplayVsyncEvent(&s_vsync_disp, &s_vsync_ev);
+        if (R_FAILED(rc)) {
+            printf("[switch] hw VSync: viGetDisplayVsyncEvent failed (0x%X), using monotonic clock\n", rc);
+            viExit();
+            s_vsync_vi_inited = 0;
+            return 0;
+        }
+    }
+
+    s_vsync_wake_cb = wake_cb;
+    s_vsync_stop = 0;
+    s_vsync_seq = 0;
+    s_vsync_last_tick = 0;
+    s_vsync_healthy = 0;
+
+    rc = threadCreate(&s_vsync_thread, vsync_relay_main, NULL, NULL, 0x4000, 0x2A, 2);
+    if (R_FAILED(rc) || R_FAILED(rc = threadStart(&s_vsync_thread))) {
+        printf("[switch] hw VSync: thread start failed (0x%X), using monotonic clock\n", rc);
+        eventClose(&s_vsync_ev);
+        viExit();
+        s_vsync_vi_inited = 0;
+        return 0;
+    }
+
+    s_vsync_started = 1;
+    printf("[switch] hardware display VSync lock active (viGetDisplayVsyncEvent, Core 2 prio 0x2A)\n");
+    return 1;
+}
+
+int switch_vsync_poll(uint32_t *seq_out, uint64_t *age_us_out)
+{
+    u64 last;
+    if (!s_vsync_started || !__atomic_load_n(&s_vsync_healthy, __ATOMIC_ACQUIRE))
+        return 0;
+    last = __atomic_load_n(&s_vsync_last_tick, __ATOMIC_ACQUIRE);
+    if (!last)
+        return 0;
+    if (age_us_out)
+        *age_us_out = armTicksToNs(armGetSystemTick() - last) / 1000ull;
+    if (seq_out)
+        *seq_out = __atomic_load_n(&s_vsync_seq, __ATOMIC_ACQUIRE);
+    return 1;
+}
+
+void switch_vsync_stop(void)
+{
+    if (s_vsync_started) {
+        __atomic_store_n(&s_vsync_stop, 1, __ATOMIC_RELEASE);
+        threadWaitForExit(&s_vsync_thread);
+        threadClose(&s_vsync_thread);
+        eventClose(&s_vsync_ev);
+        s_vsync_started = 0;
+    }
+    /* Leave the default ViDisplay open for libnx's __nx_win_exit; only drop
+     * our viInitialize reference count. */
+    if (s_vsync_vi_inited) {
+        viExit();
+        s_vsync_vi_inited = 0;
+    }
+}
+
 void switch_shutdown(void)
 {
+    switch_vsync_stop();
     appletSetMediaPlaybackState(false);
     if (s_writer_on) {
         s_writer_on = 0;

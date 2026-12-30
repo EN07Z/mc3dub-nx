@@ -381,15 +381,20 @@ static int wma_trace_on(void)
 }
 
 /* An XMEDIAPACKET's completed size and 16-bit peak, or 0 if `va` is not one. */
+static int wma_packet_ram(uint32_t va)
+{
+    return (va >= 0x10000u && va < 0x04000000u) || (va >= 0x80000000u && va < 0x84000000u);
+}
+
 static int wma_packet(uint32_t va, uint32_t *done, uint32_t *max, int *peak)
 {
     uint32_t buf, size, done_va, n, i;
-    if (va < 0x10000u || va >= 0x84000000u)
+    if (!wma_packet_ram(va))
         return 0;
     buf = MEM32(va); size = MEM32(va + 4); done_va = MEM32(va + 8);
-    if (buf < 0x10000u || buf >= 0x84000000u || !size || size > 0x400000u)
+    if (!wma_packet_ram(buf) || !size || size > 0x400000u || !wma_packet_ram(buf + size - 1u))
         return 0;
-    n = done_va && done_va < 0x84000000u ? MEM32(done_va) : size;
+    n = (done_va && wma_packet_ram(done_va)) ? MEM32(done_va) : size;
     if (n > size) n = size;
     *done = n; *max = size; *peak = 0;
     for (i = 0; i + 1 < n; i += 2) {
@@ -1186,6 +1191,7 @@ void sub_0041B170(void)
  * count +0x1C0). It showed the trap storm (targets millions of vblanks
  * ahead) and the menus' interval 2 (2026-10-18). First 40 calls, then
  * every 120th. */
+extern void nv2a_dk_note_flip_vblanks(uint32_t delta_vb) __attribute__((weak));
 extern void sub_0041B550_gen(void);
 void sub_0041B550(void)
 {
@@ -1196,8 +1202,14 @@ void sub_0041B550(void)
         const char *e = getenv("MC3_FLIP_TRACE");
         on = e && e[0] == '1';
     }
-    if (on && dev) { t_before = MEM32(dev + 0x1C8); vb = MEM32(dev + 0x1C0); }
+    if (dev) { t_before = MEM32(dev + 0x1C8); vb = MEM32(dev + 0x1C0); }
     sub_0041B550_gen();
+    if (dev && (param & 0x1Fu) == 1u && nv2a_dk_note_flip_vblanks) {
+        uint32_t t_after = MEM32(dev + 0x1C8);
+        uint32_t dvb = t_after - t_before;
+        if (dvb >= 1u && dvb <= 4u)
+            nv2a_dk_note_flip_vblanks(dvb);
+    }
     if (on && dev && (++n <= 40 || n % 120 == 0))
         fprintf(stderr, "[FLIP] #%ld param %08X cmd %u data %X | target %u -> %u, next %u, vblank %u (dev %08X)\n",
                 n, param, param & 0x1F, param >> 5, t_before, MEM32(dev + 0x1C8),
@@ -2397,6 +2409,7 @@ static void realtime_step(float real)
 {
     static int on = -1;
     static float cap;
+    static float ema = 0.0333333f;
     float f = MEMF(0x004B2D58u), scale = MEMF(0x004B2D6Cu), d, cl;
     if (on < 0) {
         const char *e = getenv("MC3_REALTIME"), *c = getenv("MC3_MAX_DT");
@@ -2407,9 +2420,27 @@ static void realtime_step(float real)
             fprintf(stderr, "[TIME] races advance in real time below 30 fps, steps up to %.4f s"
                     " (MC3_REALTIME)\n", cap);
     }
-    if (!on || MEM32(0x00534770u) == 0 || f < 0.030f || f > 0.037f || real <= f * 1.1f)
+    if (!on || MEM32(0x00534770u) == 0 || f < 0.030f || f > 0.037f)
         return;
-    d = real < cap ? real : cap;
+    /* Track smoothed wall-clock frame period; reset across loading/pause gaps
+     * (>150 ms) so a menu or load hitch never spills into driving physics. */
+    if (real <= 0.0f || real > 0.150f) {
+        ema = f;
+        return;
+    }
+    {
+        float sample = real < 0.100f ? real : 0.100f;
+        ema = ema * 0.85f + sample * 0.15f;
+    }
+    /* At stable 30 FPS (mean ~33.3 ms), normal +/-3-5 ms arrival jitter used
+     * to cross the old 1.1x (36.7 ms) trigger multiple times per second and
+     * inject +11..26% single-frame physics surges (visible microstutters while
+     * FPS stayed 30.0). Engage only when sustained FPS genuinely drops below
+     * ~26.8 FPS (ema > 37.3 ms) and this frame actually ran long (> 41.7 ms),
+     * advancing smoothly by the smoothed period rather than spiky raw delta. */
+    if (ema <= f * 1.12f || real <= f * 1.25f)
+        return;
+    d = ema < cap ? ema : cap;
     MEMF(0x004B2D70u) = d;
     MEMF(0x0053475Cu) += (d - f) * scale;           /* game time: the real step, not f */
     MEMF(0x004B2D4Cu) = d * scale;

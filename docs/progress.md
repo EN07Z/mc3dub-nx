@@ -305,6 +305,36 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r22-deko3d-framepace-fix` (30 FPS Microstutter Elimination & Music Loudness Audit)
+- **User report**:
+  1. `"port has some microstutters during gameplay on Nintendo Switch, while maintaining stable 30 frames per second"`
+  2. `"some of the driving/racing music sound more silent compared to the rest (ignore if the issue isn't real)"`
+- **Root causes diagnosed & fixed for Issue #1 (100% pixel-identical)**:
+  1. **Per-second `MC3_REALTIME` physics surges (`src/games/remix/recomp_manual.c`)**:
+     - `MC3_REALTIME=1` (ON by default in `config/remix/game.h:30`) scaled `dt` whenever a single frame arrived `> 1.1 * f` (`36.7 ms`). Baseline telemetry (`r22_diag_sd`) proved this tripped **every single second** at a locked `30.0 FPS` (`step 0.0333 .. 0.0420 (mean 0.0355) s`), injecting sudden `+11%..+26%` single-frame physics/camera surges while the compensating short follow-up frame still stepped `0.0333 s`.
+     - Replaced with an EMA frame-time tracker (`ema = 0.85 * ema + 0.15 * sample`, reset on gaps `> 150 ms`) that engages ONLY during sustained dips below ~26.8 FPS (`ema > f * 1.12f && real > f * 1.25f`) using smoothed `ema`. Also fixed `wma_packet()` pointer bounds check (`wma_packet_ram()`) so `MC3_WMA_TRACE=1` no longer crashes on unmapped addresses like `0x7FFFFFFF`.
+  2. **59.94 vs 60.00 Hz free-running vblank beat + wait rounding (`src/switch_nx.c`, `xboxrecomp/src/kernel/kernel_bridge.c`)**:
+     - Guest vblanks ran free on `VBLANK_PERIOD_US = 16683` (`59.94 Hz`), drifting `+33 µs/frame` against Switch's `60.00 Hz` LCD and crossing hardware VSync every ~15 s, while `kernel_vblank_wait_ms()` returned `1 ms` when already due and rounded up with `+999`.
+     - Added Switch hardware display VSync lock (`viGetDisplayVsyncEvent` on Core 2 prio `0x2A`, cleanly attaching to libnx's open default display when `viOpenDefaultDisplay` returns `0x1272 AlreadyOpened`, opt-out `RECOMP_NX_HW_VSYNC=0`) driving `kernel_vblank_tick()` 1:1 on the hardware VSync edge, with automatic `16667 µs` (`60.00 Hz`) monotonic fallback and exact `kernel_vblank_wait_ms()` rounding.
+  3. **Swap-interval `1` `2-2-3-1-2-2` VSync hold-time judder (`xboxrecomp/src/nv2a_dk/nv2a_dk.{h,c}`, `recomp_manual.c`)**:
+     - Changed `RECOMP_DK_SWAP_INTERVAL` default from `1` to **`"auto"`** (locks to swap interval `2` = exact 33.33 ms per frame for MC3's 30 FPS cadence, auto-dropping to `1` only if D3D submits 4+ consecutive 1-vblank 60 FPS flips via `nv2a_dk_note_flip_vblanks`; explicit `0`/`1`/`2` overrides preserved). Added `MC3_PERF` frame-pacing telemetry `pace=p50(min/p95/max j=outliers)`.
+  4. **Monolithic Static VBO Cache full-GPU stall & slot saturation (`xboxrecomp/src/nv2a_dk/nv2a_dk.{h,c}`)**:
+     - Replaced monolithic 24 MiB `svbo_mem` + 3-frame `dkFenceWait` GPU pipeline drain (`svbo_need_reset`) with **2 × 16 MiB ping-pong static VBO banks** (`32 MiB`, zero GPU stall on bank flip) and bumped `DK_SVBO_SLOTS` `2048 → 4096` (previously saturated in ~5 s of 3D city driving).
+  5. **`.lz4b` 2-slot cache thrashing (`xboxrecomp/src/kernel/lz4_blocks.c`) & `FLIP_STALL` wakeup rate (`nv2a_pb_exec.c`)**:
+     - Expanded `.lz4b` block cache from `2 → 16` slots (dynamically capped to `<= 4 MiB / block_size`, min `4`, max `16`, lazily allocated: `16 × 256 KB` LZ4 / `8 × 512 KB` ZXC) to prevent interleaved city + music streaming SD re-reads and re-decompression hitches.
+     - Relaxed `NV097_FLIP_STALL` fallback wait in `nv2a_pb_exec.c` from `1 ms → 4 ms` (`-75%` spurious Core 1 wakeups while still waking immediately on `nv2a_pb_flip_retired()`).
+- **Forensic audit of Issue #2 (Driving/racing music volume — NOT a port bug, untouched per user instruction)**:
+  - Decoded and measured all **121 licensed WMA tracks** in `mx.xwb` (`381,356,032 B`, size-identical EUR & USA) via `ffmpeg -af volumedetect` and full ASF header inspection: all 121 tracks have identical `WAVEFORMATEX` (`WMAv2 0x0161`, `44100 Hz`, stereo, `128 kbps CBR`, `block_align 5945`), zero ASF loudness/ReplayGain metadata, and identical `0.0 dBFS` peak, while original 2005 Xbox disc mastering mean RMS spans **`7.6 dB` (`-13.9 dB` to `-6.3 dB`, median `-9.5 dB`, p10 `-11.2 dB`, p90 `-7.9 dB`)** (quietest: `MIA_Denang -13.9 dB`, `DomRoland_Imagination -13.3 dB`, `DomRoland_Soundwall -13.3 dB`; loudest: `SoulOfMan_FoxyMoron / Logistics_ReleasePressure / Sunchase_AsWeLook -6.3 dB`, `SeanPaul_Breakout -6.4 dB`).
+  - Parsed all 135 Sound records in `mx.xsb` (`15,516 B`, identical EUR & USA): all use identical `0xfe00` (`-5.12 dB`) volume and identical PlayWave mixbin bytes; `tune/audio/playlist` parses cue names only; `sub_0042B3CC` fast-path matches lifted original bit-for-bit; live APU registers (`r22_diag_sd`) confirmed identical driving music voice config (`v064`/`v066`: `rate=1.088`, `ea=1.00`, `vola=285F285F` idle / `219F219F` accel, decoded WMA `peak=32768`). Confirmed authentic Xbox disc behavior; no artificial audio gain/compressor added.
+- **Build & Verification (`r22_verify2`, San Diego racing)**:
+  - Built `mc3remix-nx.nro` (`33,472,335 B`, SHA-256 `eff310dea9965b49f004033ce0905aecf763fd8d33b41b51353517c1f4c442e3`, 0 warnings; `mc3dub.dkpk` unchanged from `r21`: 370 modules, `451.2 KiB`; ELF audit: 0 Mesa/GL/`drm_nouveau` libraries linked, `switch_vsync_start`/`switch_vsync_poll`/`nv2a_dk_note_flip_vblanks` strongly linked).
+  - Live Ryujinx San Diego driving verification (`r22_verify2`):
+    - `[switch] hardware display VSync lock active (viGetDisplayVsyncEvent, Core 2 prio 0x2A)` & `swap=2(auto)` & `D3D vblank handler: 60.0 per second`.
+    - **`[TIME]` physics step during 30.0 FPS driving**: `0.0333 .. 0.0420 (mean 0.0355) s` every second (`r22_diag_sd`) → **rock-solid `0.0333 .. 0.0333 (mean 0.0333) s`** across 10 consecutive seconds (smoothly adapting to `0.0374..0.0401 s` only during a genuine 22–23 FPS dip and immediately returning to `0.0333 s`).
+    - **Presentation pacing during 30.0 FPS race start (980 dr/f)**: `pace=33.3(24.3/33.6/42.3 j=2)` (p50 `33.3 ms`, p95 `33.6 ms`).
+    - **SVBO cache**: `svbo=6641K(h=107978 f=1)` (>12× more hits vs `r21` `h=8705`), upload ring peak dropped `6087K → 3955K` (`-35%`), `vx=` CPU time dropped `1.67 → 1.38 ms/f`, zero stall on bank flip, `m=0` missing shaders.
+  - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r22-deko3d-framepace-fix\` and updated `mc3remix-nx-installer/release/`.
+
 ### 2026-12-30 — `r21-deko3d-rain-gpu-opt` (Heavy Rain GPU-Bound Optimization — 100% Pixel-Identical)
 - **Forensic analysis of Switch hardware capture & RenderDoc rain/dry traces**:
   - Analyzed Switch handheld footage (`2026123014271700_c.mp4`, 29.5s, 720p @ 384 MHz, San Diego rain race): `FPS 20–23`, `CPU 17–66%`, **`GPU 99%@384.0`**, while `RAM` bandwidth *dropped* to `3.04–3.46 GB/s` — confirming GPU WFI pipeline stalls plus Late-Z / fragment ALU bottlenecks rather than pure bandwidth saturation.

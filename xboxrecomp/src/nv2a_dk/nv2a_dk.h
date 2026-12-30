@@ -19,6 +19,7 @@ void     nv2a_dk_prof_stats(double secs, char *out, size_t n);
 void nv2a_dk_prewarm_start(void);
 void nv2a_dk_fill_hold(int delta);
 void nv2a_dk_fill_freeze(int delta);
+void nv2a_dk_note_flip_vblanks(uint32_t delta_vb);
 
 void nv2a_dk_movie_frame(uint32_t va, uint32_t w, uint32_t h,
                          const uint8_t *y, int ys, const uint8_t *u, int us,

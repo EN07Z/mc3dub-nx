@@ -5577,7 +5577,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                     : s_gpu.flip_read + 1;
                     break;
                 }
-                WaitForSingleObject(driver_event(), 1);
+                WaitForSingleObject(driver_event(), 4);
             }
         } else {
             /* The stall ends when the buffer being read is the one just

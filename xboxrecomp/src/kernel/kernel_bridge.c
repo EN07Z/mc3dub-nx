@@ -3123,8 +3123,9 @@ static int kernel_raise_interrupt(uint32_t vector)
 
 /* Vblank schedule.
  *
- * The tick is 59.94 Hz on a microsecond clock, drift-free (next += period),
- * and the timer thread sleeps only until it is due (kernel_vblank_wait_ms).
+ * The tick is 59.94 Hz (or 60.00 Hz / hardware display VSync on Switch) on a
+ * microsecond clock, drift-free (next += period), and the timer thread sleeps
+ * only until it is due (kernel_vblank_wait_ms).
  * It used to be "now + 16 ms" checked on a 10 ms wait: late and drifting,
  * ~46 Hz in a Linux race, and NFSU2 flips every second vblank -- so races
  * ran at 23 fps instead of 30 (Linux, 2026-10-02: 23 -> 30 fps).
@@ -3132,7 +3133,15 @@ static int kernel_raise_interrupt(uint32_t vector)
  * Late frames need nothing more: NFSU2's D3D flips a frame that missed its
  * vblank as soon as it is queued (sub_002F2080, the immediate-when-late
  * flag), so frame times are not quantised to whole vblanks. */
-#define VBLANK_PERIOD_US 16683                    /* 59.94 Hz */
+#ifdef __SWITCH__
+#  define VBLANK_PERIOD_US 16667                  /* 60.00 Hz: matches Switch LCD */
+extern int switch_vsync_start(void (*wake_cb)(void)) __attribute__((weak));
+extern int switch_vsync_poll(uint32_t *seq_out, uint64_t *age_us_out) __attribute__((weak));
+static uint32_t s_vb_hw_seen;
+static int      s_vb_hw_inited;
+#else
+#  define VBLANK_PERIOD_US 16683                  /* 59.94 Hz */
+#endif
 
 static long long vb_now_us(void)
 {
@@ -3146,6 +3155,20 @@ static long long vb_now_us(void)
 
 static long long     s_vb_next_us;                /* when the next vblank is due */
 static volatile LONG s_vb_count;                  /* vblanks delivered */
+
+#ifdef __SWITCH__
+static int vb_hw_live(uint32_t *seq_out)
+{
+    uint32_t seq = 0;
+    uint64_t age_us = 0;
+    if (!switch_vsync_poll || !switch_vsync_poll(&seq, &age_us))
+        return 0;
+    if (age_us > 40000ull)
+        return 0;
+    if (seq_out) *seq_out = seq;
+    return 1;
+}
+#endif
 
 /* Vblanks delivered so far: the GPU's frame clock, for RECOMP_FLIP_VBLANK
  * (nv2a_pb_exec.c). */
@@ -3166,10 +3189,22 @@ void xbox_vblank_report(double dt, char *buf, size_t n)
 /* How long the timer thread may sleep before the next vblank is due. */
 static DWORD kernel_vblank_wait_ms(void)
 {
+#ifdef __SWITCH__
+    uint32_t seq = 0;
+    if (vb_hw_live(&seq)) {
+        if (seq != s_vb_hw_seen)
+            return 0;
+        /* Hardware VSync relay wakes xbox_irq_line_event() immediately on the
+         * exact display VSync edge; 10 ms bounds timer DPC wakeups only. */
+        return 10;
+    }
+#endif
     long long d = s_vb_next_us - vb_now_us();
     if (d <= 0)
-        return 1;
-    d = (d + 999) / 1000;
+        return 0;
+    d = (d + 500) / 1000;
+    if (d <= 0)
+        d = 1;
     return d > 10 ? 10 : (DWORD)d;
 }
 
@@ -3184,6 +3219,21 @@ static void kernel_vblank_tick(void)
         return;
 
     now = vb_now_us();
+#ifdef __SWITCH__
+    {
+        uint32_t seq = 0;
+        if (vb_hw_live(&seq)) {
+            if (seq == s_vb_hw_seen)
+                return;
+            /* Fire 1:1 on each physical Switch display VSync edge; keep
+             * s_vb_next_us phase-aligned for instant seamless fallback if
+             * display VSync pauses (sleep / dock switch / non-60 Hz mode). */
+            s_vb_hw_seen = seq;
+            s_vb_next_us = now + VBLANK_PERIOD_US;
+            goto deliver_vblank;
+        }
+    }
+#endif
     if (!s_vb_next_us)
         s_vb_next_us = now;
     if (now < s_vb_next_us)
@@ -3192,6 +3242,9 @@ static void kernel_vblank_tick(void)
         s_vb_next_us = now + VBLANK_PERIOD_US;    /* far behind: restart here */
     else
         s_vb_next_us += VBLANK_PERIOD_US;         /* on time: no drift */
+#ifdef __SWITCH__
+deliver_vblank:
+#endif
     InterlockedIncrement(&s_vb_count);
 
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
@@ -3526,6 +3579,14 @@ static int timer_pass_due(long long now_ms)
     int i;
     if (xbox_irq_lines() || g_dpc_head != g_dpc_tail)
         return 1;
+#ifdef __SWITCH__
+    {
+        uint32_t seq = 0;
+        if (vb_hw_live(&seq) && seq != s_vb_hw_seen
+            && xbox_GetConnectedInterrupt(NV2A_VECTOR))
+            return 1;
+    }
+#endif
     if (s_vb_next_us && vb_now_us() >= s_vb_next_us
         && xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return 1;
@@ -3534,6 +3595,13 @@ static int timer_pass_due(long long now_ms)
             return 1;
     return 0;
 }
+
+#ifdef __SWITCH__
+static void vb_hw_wake(void)
+{
+    SetEvent(xbox_irq_line_event());
+}
+#endif
 
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 {
@@ -3547,6 +3615,10 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         /* Run ISR/DPC timer thread at priority 0x2B (above APU's 0x2C) on Core 2/0
          * to prevent APU from preempting it while it holds the guest lock (priority inversion). */
         xbox_nx_pin_mask(2, 0x5u, 0x2B);
+        if (!s_vb_hw_inited && switch_vsync_start) {
+            s_vb_hw_inited = 1;
+            switch_vsync_start(vb_hw_wake);
+        }
     }
 #endif
     if (slot < 0) {

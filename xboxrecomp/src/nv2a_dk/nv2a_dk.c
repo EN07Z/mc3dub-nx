@@ -60,8 +60,10 @@ extern int  nv2a_exec_busy_percent(void);
 #define DK_DESC_MEM_SZ      (256u << 10)  /* 256 KiB image+sampler descriptor sets */
 #define DK_CMD_MEM_SZ       (24u << 20)   /* 24 MiB command memory (8 MiB / frame) */
 #define DK_UPLOAD_MEM_SZ    (72u << 20)   /* 72 MiB streaming/staging ring (24 MiB / slot) */
-#define DK_SVBO_MEM_SZ      (24u << 20)   /* 24 MiB persistent GPU-side static VBO cache */
-#define DK_SVBO_SLOTS       2048u
+#define DK_SVBO_BANKS       2u
+#define DK_SVBO_BANK_SZ     (16u << 20)   /* 16 MiB per ping-pong static VBO bank */
+#define DK_SVBO_MEM_SZ      (DK_SVBO_BANKS * DK_SVBO_BANK_SZ) /* 32 MiB zero-stall dual-bank SVBO */
+#define DK_SVBO_SLOTS       4096u
 #define DK_IMG_POOL_SZ      (192u << 20)  /* 192 MiB GPU image pool */
 #define DK_FB_HANDHELD_W    1280u
 #define DK_FB_HANDHELD_H    720u
@@ -125,7 +127,11 @@ static struct {
     uint32_t       fb_w, fb_h;
     int            docked;
     int            scale_auto;
+    int            swap_interval_auto;
     uint32_t       swap_interval;
+    volatile uint32_t want_swap_interval;
+    uint32_t       flip_vb1_streak;
+    uint32_t       flip_vb2_streak;
     DkFence        frame_fences[DK_FRAMES];
     uint32_t       slot;
     uint32_t       frame_id;
@@ -278,14 +284,20 @@ static struct {
     } vcache[DK_VCACHE_SZ];
     uint32_t       vcache_tag;
 
-    /* Persistent 24 MiB GPU-side static VBO cache (avoids re-copying 4+ MB/f of
-     * static city/car meshes from guest RAM every frame). */
+    /* Persistent 2x16 MiB ping-pong GPU-side static VBO cache: switching banks
+     * on fill retires the full bank cleanly without stalling all 3 in-flight
+     * GPU frames (eliminating mid-drive city-streaming hitches). */
     DkMemBlock     svbo_mem;
     uint8_t       *svbo_cpu;
     DkGpuAddr      svbo_gpu;
+    uint32_t       svbo_bank;
     uint32_t       svbo_off;
+    uint32_t       svbo_used;
+    uint32_t       svbo_bank_retire_frame[DK_SVBO_BANKS];
+    uint32_t       svbo_bank_retire_slot[DK_SVBO_BANKS];
     int            svbo_dirty;
     int            svbo_need_reset;
+    uint32_t       stat_svbo_flips;
     struct {
         const uint8_t *ptr;
         uint32_t       bytes;
@@ -296,6 +308,12 @@ static struct {
         uint64_t       hash;
         DkGpuAddr      gpu;
     } svbo[DK_SVBO_SLOTS];
+
+    /* Per-frame presentation interval pacing stats (active under MC3_PERF). */
+    uint64_t       pace_prev_tick;
+    float          pace_ms[256];
+    uint32_t       pace_n;
+    uint32_t       pace_jitter;
 
     /* Stats & per-phase CPU profiler (in ARM system ticks, active only under MC3_PERF). */
     int               perf_on;
@@ -485,24 +503,29 @@ static int svbo_lookup_or_upload(const uint8_t *ptr, uint32_t bytes, DkGpuAddr *
         if (!g_dk.svbo[idx].ptr && empty < 0)
             empty = (int)idx;
     }
-    if (empty < 0)
+    if (empty < 0) {
+        if (g_dk.svbo_used >= (DK_SVBO_SLOTS * 3u) / 4u)
+            g_dk.svbo_need_reset = 1;
         return 0;
+    }
     {
         uint32_t off = align_up(g_dk.svbo_off, 16u);
-        if (off > DK_SVBO_MEM_SZ || bytes > DK_SVBO_MEM_SZ - off) {
+        uint32_t bank_base = g_dk.svbo_bank * DK_SVBO_BANK_SZ;
+        if (off > DK_SVBO_BANK_SZ || bytes > DK_SVBO_BANK_SZ - off) {
             g_dk.svbo_need_reset = 1;
             return 0;
         }
         hash = svbo_hash8(ptr, bytes);
-        memcpy(g_dk.svbo_cpu + off, ptr, bytes);
+        memcpy(g_dk.svbo_cpu + bank_base + off, ptr, bytes);
         g_dk.svbo_off = off + bytes;
+        g_dk.svbo_used++;
         g_dk.svbo[empty].ptr = ptr;
         g_dk.svbo[empty].bytes = bytes;
         g_dk.svbo[empty].last_frame = g_dk.frame_id;
         g_dk.svbo[empty].is_dynamic = 0;
         g_dk.svbo[empty].stable_frames = 0;
         g_dk.svbo[empty].hash = hash;
-        g_dk.svbo[empty].gpu = g_dk.svbo_gpu + off;
+        g_dk.svbo[empty].gpu = g_dk.svbo_gpu + bank_base + off;
         g_dk.svbo_dirty = 1;
         *out_gpu = g_dk.svbo[empty].gpu;
         return 1;
@@ -593,12 +616,22 @@ static void cmdbuf_begin_frame(void)
         return;
     dkFenceWait(&g_dk.frame_fences[g_dk.slot], -1);
     if (g_dk.svbo_need_reset) {
-        uint32_t fi;
-        for (fi = 0; fi < DK_FRAMES; fi++)
-            dkFenceWait(&g_dk.frame_fences[fi], -1);
+        uint32_t cur_bank = g_dk.svbo_bank;
+        uint32_t next_bank = cur_bank ^ 1u;
+        g_dk.svbo_bank_retire_frame[cur_bank] = g_dk.frame_id;
+        g_dk.svbo_bank_retire_slot[cur_bank] = (g_dk.slot + DK_FRAMES - 1u) % DK_FRAMES;
+        /* Only wait on next_bank's retiring fence if it was retired fewer than
+         * DK_FRAMES ago (virtually never with 16 MiB banks -> zero GPU stall!). */
+        if (g_dk.svbo_bank_retire_frame[next_bank] != 0u &&
+            (g_dk.frame_id - g_dk.svbo_bank_retire_frame[next_bank]) < DK_FRAMES) {
+            dkFenceWait(&g_dk.frame_fences[g_dk.svbo_bank_retire_slot[next_bank]], -1);
+        }
+        g_dk.svbo_bank = next_bank;
         g_dk.svbo_off = 0;
+        g_dk.svbo_used = 0;
         memset(g_dk.svbo, 0, sizeof(g_dk.svbo));
         g_dk.svbo_need_reset = 0;
+        g_dk.stat_svbo_flips++;
     }
     dk_img_pool_drain_slot(&g_dk.img_pool, g_dk.slot);
     dkCmdBufClear(g_dk.cb);
@@ -862,7 +895,18 @@ static int dk_init(void)
     e = getenv("RECOMP_DK_FLIP_Y");      g_dk.flip_y = (e && e[0] == '1');
     e = getenv("RECOMP_DK_TILED_CACHE"); g_dk.tiled_cache_on = !(e && e[0] == '0');
     e = getenv("RECOMP_DK_Z_COMPRESS");  g_dk.z_compress_on = !(e && e[0] == '0');
-    e = getenv("RECOMP_DK_SWAP_INTERVAL"); g_dk.swap_interval = (e && e[0]) ? (uint32_t)atoi(e) : 1u;
+    e = getenv("RECOMP_DK_SWAP_INTERVAL");
+    if (e && e[0] && strcmp(e, "auto") != 0) {
+        g_dk.swap_interval_auto = 0;
+        g_dk.swap_interval = (uint32_t)atoi(e);
+    } else {
+        /* Default "auto" = 2 (matches MC3's native 30 FPS / 2-vblank cadence,
+         * preventing 3-1 VSync hold microstutters on Switch's 60 Hz display;
+         * drops to 1 automatically if D3D submits consecutive 1-vblank flips). */
+        g_dk.swap_interval_auto = 1;
+        g_dk.swap_interval = 2u;
+    }
+    g_dk.want_swap_interval = g_dk.swap_interval;
 
     /* 1. Device: OriginUpperLeft + DepthZeroToOne. */
     dkDeviceMakerDefaults(&dm);
@@ -1013,11 +1057,12 @@ static int dk_init(void)
     }
 
     g_dk.inited = 1;
-    fprintf(stderr, "  [DK] native Deko3D ready (%s %ux%u, scale=%g%s small=%g sq=%d fxaa=%d sharp=%g trim=%d rtedge=%d cube=%d tile=%d zcomp=%d swap=%u)\n",
+    fprintf(stderr, "  [DK] native Deko3D ready (%s %ux%u, scale=%g%s small=%g sq=%d fxaa=%d sharp=%g trim=%d rtedge=%d cube=%d tile=%d zcomp=%d swap=%u%s)\n",
             g_dk.docked ? "docked" : "handheld", g_dk.fb_w, g_dk.fb_h,
             g_dk.scale, g_dk.scale_auto ? "(auto)" : "", g_dk.small_scale, g_dk.square,
             g_dk.fxaa_on, g_dk.sharpen, g_dk.edge_trim, g_dk.rt_edge_on, g_dk.cube_on,
-            g_dk.tiled_cache_on, g_dk.z_compress_on, g_dk.swap_interval);
+            g_dk.tiled_cache_on, g_dk.z_compress_on, g_dk.swap_interval,
+            g_dk.swap_interval_auto ? "(auto)" : "");
     return 1;
 }
 
@@ -2784,11 +2829,32 @@ static void dk_flip(void)
 
     if (g_dk.cmd_used[g_dk.slot] > g_dk.stat_cmd_peak)
         g_dk.stat_cmd_peak = g_dk.cmd_used[g_dk.slot];
+    if (g_dk.swap_interval_auto && g_dk.swapchain) {
+        uint32_t want_si = __atomic_load_n(&g_dk.want_swap_interval, __ATOMIC_RELAXED);
+        if (want_si != g_dk.swap_interval) {
+            dkSwapchainSetSwapInterval(g_dk.swapchain, want_si);
+            g_dk.swap_interval = want_si;
+        }
+    }
     cmdbuf_submit_flush(1);
     if (dk_check_queue("present"))
         dkQueuePresentImage(g_dk.queue, g_dk.swapchain, img_slot);
 
     saltynx_heartbeat(g_dk.fb_w, g_dk.fb_h);
+    if (g_dk.perf_on) {
+        uint64_t pnow = armGetSystemTick();
+        uint64_t pfreq = armGetSystemTickFreq();
+        if (g_dk.pace_prev_tick && pfreq) {
+            float dt_ms = (float)((double)(pnow - g_dk.pace_prev_tick) * 1000.0 / (double)pfreq);
+            if (dt_ms < 250.0f) {
+                if (g_dk.pace_n < 256u)
+                    g_dk.pace_ms[g_dk.pace_n++] = dt_ms;
+                if (dt_ms > 40.0f || dt_ms < 25.0f)
+                    g_dk.pace_jitter++;
+            }
+        }
+        g_dk.pace_prev_tick = pnow;
+    }
     g_dk.slot = (g_dk.slot + 1u) % DK_FRAMES;
     g_dk.frame_id++;
     __atomic_add_fetch(&g_dk.stat_frames, 1, __ATOMIC_RELAXED);
@@ -2881,6 +2947,7 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     uint32_t loaded = 0, total = 0, miss = 0, cused = 0, ccap = 0;
     uint32_t tx_st = 0, tx_fast = 0, tx_hs = 0, tx_hf = 0, tx_up = 0;
     char pb_buf[256];
+    char pace_buf[96] = "";
     uint64_t freq = armGetSystemTickFreq();
     double to_ms = (dframes > 0 && freq > 0) ? (1000.0 / ((double)freq * (double)dframes)) : 0.0;
     double ms_sf = (double)g_dk.prof_surf * to_ms;
@@ -2896,18 +2963,33 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     last_frames = cur_frames;
     if (!out || n == 0)
         return;
+    if (g_dk.pace_n > 0) {
+        uint32_t pn = g_dk.pace_n, i, j;
+        float arr[256];
+        memcpy(arr, g_dk.pace_ms, pn * sizeof(float));
+        for (i = 1; i < pn; i++) {
+            float v = arr[i];
+            j = i;
+            while (j > 0 && arr[j - 1] > v) { arr[j] = arr[j - 1]; j--; }
+            arr[j] = v;
+        }
+        snprintf(pace_buf, sizeof(pace_buf), " pace=%.1f(%.1f/%.1f/%.1f j=%u)",
+                 arr[pn / 2u], arr[0], arr[(pn * 95u) / 100u], arr[pn - 1u], g_dk.pace_jitter);
+        g_dk.pace_n = 0;
+        g_dk.pace_jitter = 0;
+    }
     dk_shader_stats(g_dk.sh, &loaded, &total, &miss, &cused, &ccap);
     dk_tex_take_stats(g_dk.tex, &tx_st, &tx_fast, &tx_hs, &tx_hf, &tx_up);
     nv2a_pb_prof_stats(dframes, pb_buf, sizeof(pb_buf));
     snprintf(out, n,
-             "DK %.1f/s %ux%u dr=%u(ez=%u lz=%u sub=%u) rb=%u zc=%u cl=%u bl=%u up=%uK/%uK svbo=%uK(h=%u) cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
+             "DK %.1f/s %ux%u%s dr=%u(ez=%u lz=%u sub=%u) rb=%u zc=%u cl=%u bl=%u up=%uK/%uK svbo=%uK(h=%u f=%u) cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
              secs > 0.0 ? (double)dframes / secs : 0.0,
-             g_dk.fb_w, g_dk.fb_h,
+             g_dk.fb_w, g_dk.fb_h, pace_buf,
              g_dk.stat_draws, g_dk.stat_ez_draws, g_dk.stat_at_draws, g_dk.stat_submits,
              g_dk.stat_rt_barriers, g_dk.stat_zconv,
              g_dk.stat_clears, g_dk.stat_blits,
              g_dk.stat_up_peak >> 10, g_dk.upload.slot_size >> 10,
-             g_dk.svbo_off >> 10, g_dk.stat_svbo_hits,
+             g_dk.svbo_off >> 10, g_dk.stat_svbo_hits, g_dk.stat_svbo_flips,
              g_dk.stat_cmd_peak >> 10,
              g_dk.stat_vsc_hits, g_dk.stat_vsc_miss,
              g_dk.img_pool.off >> 10,
@@ -2954,6 +3036,21 @@ void nv2a_dk_fill_hold(int delta)
 void nv2a_dk_fill_freeze(int delta)
 {
     __atomic_add_fetch(&g_dk.fill_freeze, delta, __ATOMIC_RELAXED);
+}
+
+void nv2a_dk_note_flip_vblanks(uint32_t delta_vb)
+{
+    if (!g_dk.swap_interval_auto)
+        return;
+    if (delta_vb == 1u) {
+        g_dk.flip_vb2_streak = 0;
+        if (++g_dk.flip_vb1_streak >= 4u)
+            __atomic_store_n(&g_dk.want_swap_interval, 1u, __ATOMIC_RELAXED);
+    } else if (delta_vb >= 2u) {
+        g_dk.flip_vb1_streak = 0;
+        if (++g_dk.flip_vb2_streak >= 2u)
+            __atomic_store_n(&g_dk.want_swap_interval, 2u, __ATOMIC_RELAXED);
+    }
 }
 
 void nv2a_dk_movie_frame(uint32_t va, uint32_t w, uint32_t h,

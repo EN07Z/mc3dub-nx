@@ -21,7 +21,8 @@
 #include "thirdparty/lz4/lz4.h"
 #include "thirdparty/zxc/include/zxc.h"
 
-#define LZ4B_CACHE_SLOTS 2u
+#define LZ4B_CACHE_SLOTS 16u
+#define LZ4B_CACHE_BUDGET (4u * 1024u * 1024u) /* max 4 MiB decompressed block cache per open file */
 #define LZ4B_MAX_BLOCK   (16u * 1024u * 1024u)
 #define LZ4B_MAX_BLOCKS  (4u * 1024u * 1024u)
 
@@ -64,6 +65,7 @@ struct Lz4bFile {
     size_t         zxc_dst_cap;
     uint8_t       *zxc_dst;     /* scratch buffer when ZXC needs > block_size */
     Lz4bCacheSlot  cache[LZ4B_CACHE_SLOTS];
+    uint32_t       cache_cap;
     uint64_t       clock;
     int64_t        pos;
     pthread_mutex_t lock;
@@ -194,6 +196,12 @@ Lz4bFile *lz4b_open_fd(int fd, uint64_t file_size, lz4b_read_fn rfn)
     f->block_size  = block_size;
     f->raw_size    = raw_size;
     f->block_count = block_count;
+    {
+        uint32_t cap = block_size ? (LZ4B_CACHE_BUDGET / block_size) : 4u;
+        if (cap < 4u) cap = 4u;
+        if (cap > LZ4B_CACHE_SLOTS) cap = LZ4B_CACHE_SLOTS;
+        f->cache_cap = cap;
+    }
     pthread_mutex_init(&f->lock, NULL);
 
     for (uint32_t i = 0; i < LZ4B_CACHE_SLOTS; i++)
@@ -313,7 +321,7 @@ static const uint8_t *get_block(Lz4bFile *f, uint32_t idx, uint32_t *out_len)
     uint32_t raw_len = block_raw_len(f, idx);
     uint32_t stored  = f->sizes[idx];
 
-    for (uint32_t i = 0; i < LZ4B_CACHE_SLOTS; i++) {
+    for (uint32_t i = 0; i < f->cache_cap; i++) {
         if (f->cache[i].block_idx == idx && f->cache[i].data) {
             f->cache[i].stamp = ++f->clock;
             if (out_len) *out_len = f->cache[i].raw_len;

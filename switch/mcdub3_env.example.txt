@@ -160,6 +160,11 @@
 # Dedicated 3-core Switch thread pinning (C0=game, C1=nv2a/Deko3D, C2=APU/bg).
 #RECOMP_NX_PIN=1
 
+# Lock guest 60 Hz vblank interrupts to the Nintendo Switch hardware display
+# VSync event (viGetDisplayVsyncEvent) to eliminate 59.94 vs 60.00 Hz clock
+# beat microstutters (ON by default; set 0 to use monotonic timer fallback).
+#RECOMP_NX_HW_VSYNC=1
+
 # Request Nintendo's official stock handheld 3D GPU profile (0x00020004 =
 # 384 MHz GPU instead of eco 307.2 MHz). Set 0 to stay on eco 307.2 MHz.
 #RECOMP_NX_GPU_384=1
@@ -191,8 +196,10 @@
 # motion-blur depth sampling (zconv). Set to 0 for troubleshooting only.
 #RECOMP_DK_Z_COMPRESS=1
 
-# Swapchain present interval (1 = 60 Hz vsync, 0 = unlocked / tear on miss).
-#RECOMP_DK_SWAP_INTERVAL=1
+# Swapchain present interval: "auto" (default: 2 = exact 33.33 ms / 30 FPS
+# cadence, auto-dropping to 1 if 60 FPS flips are submitted), 1 = 60 Hz vsync,
+# 2 = forced 30 Hz vsync, 0 = unlocked / tear on miss.
+#RECOMP_DK_SWAP_INTERVAL=auto
 
 # Emergency vertical flip toggle if display appears inverted on specific setups.
 #RECOMP_DK_FLIP_Y=0
