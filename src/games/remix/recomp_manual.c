@@ -124,73 +124,149 @@ void sub_002E9AC0(void)
  * in between waits, never runs ahead. MC3_FENCE_FIX=0 turns it off.
  */
 static uint32_t s_fence_sem_va;
-static RECOMP_TLS uint32_t t_fence_target, t_fence_saved;
-static RECOMP_TLS int t_fence_fixed;
-extern void recomp_set_spin_hook(void (*fn)(void));
-
-/* Compare-and-swap on guest memory: the executor writes it from its thread. */
-static uint32_t fence_cas(uint32_t va, uint32_t expect, uint32_t want)
-{
-    uint32_t *p = (uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
-    __atomic_compare_exchange_n(p, &expect, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    return expect;                            /* the value found */
-}
-
-#ifdef __SWITCH__
-extern void svcSleepThread(int64_t nano);
-extern int  xbox_gil_suspend(void);
-extern void xbox_gil_resume(int depth);
-#endif
-
-static void fence_spin_hook(void)
-{
-    uint32_t gpu;
-    if (!s_fence_sem_va)
-        return;
-    if (t_fence_fixed) {
-        /* Still spinning after the fix: some other loop -- give it the
-         * real value back. */
-        fence_cas(s_fence_sem_va, t_fence_target, t_fence_saved);
-        t_fence_fixed = 0;
-        return;
-    }
-    gpu = __atomic_load_n((uint32_t *)((uintptr_t)s_fence_sem_va + g_xbox_mem_offset), __ATOMIC_SEQ_CST);
-    if (gpu == t_fence_target)
-        return;
-    if ((int32_t)(gpu - t_fence_target) < 0) {
-#ifdef __SWITCH__
-        /* GPU/vblank has not reached the fence yet: suspend the GIL and sleep
-         * 200 us instead of hammering 180k GIL lock/unlocks/sec on Core 0. */
-        static int s_sleep = -1;
-        if (s_sleep < 0) {
-            const char *e = getenv("MC3_FENCE_SLEEP");
-            s_sleep = !(e && e[0] == '0');
-        }
-        if (s_sleep) {
-            int d = xbox_gil_suspend();
-            svcSleepThread(200000);
-            xbox_gil_resume(d);
-        }
-#endif
-        return;                                /* not there yet */
-    }
-    if (fence_cas(s_fence_sem_va, gpu, t_fence_target) == gpu) {
-        static int logged;
-        t_fence_saved = gpu;
-        t_fence_fixed = 1;
-        if (logged++ < 5)
-            fprintf(stderr, "[D3D] fence wait: GPU at %08X ran past fence %08X and the "
-                            "window -- released\n", gpu, t_fence_target);
-    }
-}
+static RECOMP_TLS int t_in_block_on_time;
 
 extern void sub_004165A0_gen(void);
+extern void sub_004164E0(void);
+extern void sub_004163C0(void);
 extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
-extern int xbox_gil_is_main(void);
+extern int  nv2a_pb_sem_wait(uint32_t sem_va, uint32_t target, uint32_t timeout_ms);
+extern void xbox_nv2a_kick_put(void);
+extern int  xbox_gil_suspend(void);
+extern void xbox_gil_resume(int depth);
+extern int  xbox_gil_is_main(void);
 #ifdef MC3_FUNC_PROF
 extern void mc3_prof_work_end(int is_main);
 extern void mc3_prof_work_start(int is_main);
 #endif
+
+static uint64_t fence_ms_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+/* Direct, race-free replacement for D3D::BlockOnTime(uint32_t target, uint32_t flags).
+ *
+ * Stock XDK D3D's sub_004165A0_gen patches a live NOP(5) software-method trap
+ * directly into the pushbuffer RAM ahead of DMA_GET and sleeps on a single
+ * KEVENT (dev+0x1DCC) with INFINITE timeout. On multi-core AArch64 (Switch)
+ * that races with Core 1's pushbuffer reader (live patch behind GET or torn
+ * (0x40100, 0) word -> missed NOP(5) -> permanent freeze with 0% GPU while
+ * audio threads keep running).
+ *
+ * Instead, wait directly on the GPU-written semaphore (*sem_va, updated with
+ * release semantics + condvar wake on every 0x1D70 method in nv2a_pb_exec.c).
+ * Preserves exact D3D cyclic-window fast-exit, target==handed fence insertion
+ * (sub_004164E0(0)), optional dev+0x19FC callback, and multi-thread safety
+ * (no shared KEVENT, no live pushbuffer mutation, no 200 us polling).
+ * MC3_FENCE_FIX=0 restores the original sub_004165A0_gen() for comparison. */
+static void block_on_time_fast(uint32_t dev, uint32_t sem_va)
+{
+    uint32_t target = MEM32(g_esp + 4u);
+    uint32_t flags  = MEM32(g_esp + 8u);
+    uint32_t save_ebx = g_ebx, save_esi = g_esi, save_edi = g_edi, save_ebp = g_ebp;
+    volatile uint32_t *sem_ptr = (volatile uint32_t *)XBOX_PTR(sem_va);
+    uint32_t gpu = __atomic_load_n(sem_ptr, __ATOMIC_ACQUIRE);
+    uint32_t handed = MEM32(dev + 0x2Cu);
+
+    /* Fast exit: identical cyclic window check to loc_004165A0..004165BE. */
+    if ((uint32_t)(handed - target) >= (uint32_t)(handed - gpu)) {
+        g_esp += 12u; /* stdcall ret 8 */
+        return;
+    }
+
+    /* Waiting on the current not-yet-inserted fence: emit it and kick off. */
+    if (target == handed) {
+        g_esp -= 8u;
+        MEM32(g_esp + 4u) = 0u;
+        MEM32(g_esp) = 0u;
+        sub_004164E0();
+    }
+
+    /* Optional D3D block callback (loc_004166B5). */
+    {
+        uint32_t cb_va = MEM32(dev + 0x19FCu);
+        if (cb_va) {
+            recomp_func_t cb = recomp_lookup(cb_va);
+            if (!cb) cb = recomp_lookup_manual(cb_va);
+            if (cb) {
+                MEM32(dev + 0x1A00u) = target;
+                g_esp -= 8u;
+                MEM32(g_esp + 4u) = flags | 0x80000000u;
+                MEM32(g_esp) = 0u;
+                cb();
+                g_esp += 4u; /* cdecl caller pops arg */
+            }
+        }
+    }
+
+    gpu = __atomic_load_n(sem_ptr, __ATOMIC_ACQUIRE);
+    if ((int32_t)(gpu - target) < 0 && !(MEM32(dev + 8u) & 0x2000u)) {
+        int gil = xbox_gil_suspend();
+        uint64_t wait_start_ms = 0, last_log_ms = 0;
+        int kicked_rescue = 0;
+
+        xbox_nv2a_kick_put();
+        while ((int32_t)(__atomic_load_n(sem_ptr, __ATOMIC_ACQUIRE) - target) < 0) {
+            if (nv2a_pb_sem_wait(sem_va, target, 10u))
+                break;
+            if (__atomic_load_n((volatile uint32_t *)XBOX_PTR(dev + 8u), __ATOMIC_ACQUIRE) & 0x2000u)
+                break;
+            xbox_nv2a_kick_put();
+            {
+                uint64_t now_ms = fence_ms_now();
+                if (!wait_start_ms) {
+                    wait_start_ms = now_ms;
+                    last_log_ms = now_ms;
+                }
+                /* Safety net: if GPU is completely idle (PUT==GET) for 100 ms
+                 * while unkicked commands sit in dev->pb_cur, kick them off. */
+                if (!kicked_rescue && now_ms - wait_start_ms >= 100u) {
+                    uint32_t user = MEM32(dev + 0x1C20u);
+                    uint32_t dput = __atomic_load_n((volatile uint32_t *)XBOX_PTR(user + 0x40u), __ATOMIC_ACQUIRE);
+                    uint32_t dget = __atomic_load_n((volatile uint32_t *)XBOX_PTR(user + 0x44u), __ATOMIC_ACQUIRE);
+                    if (dput == dget && (MEM32(dev + 8u) & 0x2004u) == 0u &&
+                        (MEM32(dev) & 0x0FFFFFFFu) != dput) {
+                        kicked_rescue = 1;
+                        xbox_gil_resume(gil);
+                        if ((int32_t)(__atomic_load_n(sem_ptr, __ATOMIC_ACQUIRE) - target) < 0 &&
+                            (MEM32(dev + 8u) & 0x2004u) == 0u) {
+                            uint32_t save_ecx = g_ecx;
+                            g_ecx = dev;
+                            g_esp -= 4u;
+                            MEM32(g_esp) = 0u;
+                            sub_004163C0();
+                            g_ecx = save_ecx;
+                            fprintf(stderr, "[D3D] BlockOnTime: kicked deferred pushbuffer for fence %08X (gpu %08X)\n",
+                                    target, __atomic_load_n(sem_ptr, __ATOMIC_ACQUIRE));
+                            fflush(stderr);
+                        }
+                        gil = xbox_gil_suspend();
+                    }
+                }
+                if (now_ms - last_log_ms >= 2000u) {
+                    uint32_t user = MEM32(dev + 0x1C20u);
+                    fprintf(stderr, "[D3D] BlockOnTime wait >%llu ms: target=%08X gpu=%08X handed=%08X put=%08X get=%08X\n",
+                            (unsigned long long)(now_ms - wait_start_ms), target,
+                            __atomic_load_n(sem_ptr, __ATOMIC_ACQUIRE), MEM32(dev + 0x2Cu),
+                            MEM32(user + 0x40u), MEM32(user + 0x44u));
+                    fflush(stderr);
+                    last_log_ms = now_ms;
+                }
+            }
+        }
+        xbox_gil_resume(gil);
+    }
+
+    g_ebx = save_ebx;
+    g_esi = save_esi;
+    g_edi = save_edi;
+    g_ebp = save_ebp;
+    g_esp += 12u; /* stdcall ret 8 */
+}
+
 void sub_004165A0(void)
 {
     static uint32_t sem_va;
@@ -198,13 +274,12 @@ void sub_004165A0(void)
     static int perf_on = -1;
     static uint64_t s_last_exit_ns, s_win_start_ns, s_work_ns, s_wait_ns;
     static uint32_t s_frames;
-    uint32_t save_target = t_fence_target, save_saved = t_fence_saved;
-    int save_fixed = t_fence_fixed;
+    int nested = t_in_block_on_time;
     int do_perf;
     uint64_t t_enter = 0;
+    uint32_t device = MEM32(0x00422D78u);
 
     if (!sem_va) {
-        uint32_t device = MEM32(0x00422D78u);
         uint32_t sem = device ? MEM32(device + 0x30u) : 0;
         if (sem) {
             sem_va = sem;
@@ -221,7 +296,7 @@ void sub_004165A0(void)
     if (perf_on < 0)
         perf_on = (getenv("MC3_PERF") != NULL);
     {
-        int is_main = !save_target && xbox_gil_is_main();
+        int is_main = !nested && xbox_gil_is_main();
 #ifdef MC3_FUNC_PROF
         mc3_prof_work_end(is_main);
 #endif
@@ -235,22 +310,15 @@ void sub_004165A0(void)
             s_work_ns += (t_enter - s_last_exit_ns);
         if (!s_win_start_ns) s_win_start_ns = t_enter;
     }
-    if (!fix || !s_fence_sem_va) {
+    t_in_block_on_time = 1;
+    if (!fix || !device || !s_fence_sem_va) {
         sub_004165A0_gen();
     } else {
-        t_fence_target = MEM32(g_esp + 4);         /* (time, flags), stdcall */
-        t_fence_fixed = 0;
-        recomp_set_spin_hook(fence_spin_hook);
-        sub_004165A0_gen();
-        if (t_fence_fixed)
-            fence_cas(s_fence_sem_va, t_fence_target, t_fence_saved);
-        t_fence_target = save_target;
-        t_fence_saved = save_saved;
-        t_fence_fixed = save_fixed;
-        recomp_set_spin_hook(save_target ? fence_spin_hook : NULL);
+        block_on_time_fast(device, s_fence_sem_va);
     }
+    t_in_block_on_time = nested;
 #ifdef MC3_FUNC_PROF
-    mc3_prof_work_start(!save_target && xbox_gil_is_main());
+    mc3_prof_work_start(!nested && xbox_gil_is_main());
 #endif
     if (do_perf) {
         struct timespec ts;
@@ -1015,9 +1083,15 @@ void sub_0020E140(void)
  * runs fast on Linux and reads no clock, so its time base is suspect). */
 volatile long g_mc3_d3d_vblanks;
 volatile uint32_t g_mc3_d3d_device;       /* ecx of the vblank handler: D3D's device */
+extern void xbox_Nv2aVblankTaken(void);
 extern void sub_0041B250_gen(void);
 void sub_0041B250(void)
 {
+    /* Clear PMC_INTR_0 bit 24 / PCRTC_INTR_0 bit 0 immediately so the handler's
+     * end-of-vblank spin (loc_0041B300) exits on its first check instead of
+     * spinning at priority 0x2B holding the GIL + dispatch lock and starving
+     * nv2a_flag_thread on Core 2. */
+    xbox_Nv2aVblankTaken();
     g_mc3_d3d_vblanks++;
     g_mc3_d3d_device = g_ecx;
     sub_0041B250_gen();

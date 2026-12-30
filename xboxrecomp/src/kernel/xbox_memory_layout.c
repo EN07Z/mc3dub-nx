@@ -1048,6 +1048,45 @@ void xbox_Nv2aVblankDrop(void)
     vblank_set(0);
 }
 
+/* Atomic 32-bit register helpers: PMC_INTR_0 / PGRAPH_INTR / PCRTC_INTR_0 /
+ * PFB_0x100410 are updated concurrently across cores (timer/DPC, main thread,
+ * nv2a_flag_thread, nv2a_ack_thread). Plain RMW loses concurrent bits on ARM64. */
+static inline void nv2a_reg_and32(volatile uint32_t *p, uint32_t mask)
+{
+#if defined(_MSC_VER)
+    _InterlockedAnd((volatile long *)p, (long)mask);
+#else
+    __atomic_fetch_and(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static inline void nv2a_reg_or32(volatile uint32_t *p, uint32_t mask)
+{
+#if defined(_MSC_VER)
+    _InterlockedOr((volatile long *)p, (long)mask);
+#else
+    __atomic_fetch_or(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static inline uint32_t nv2a_reg_load32(volatile uint32_t *p)
+{
+#if defined(_MSC_VER)
+    return (uint32_t)_InterlockedOr((volatile long *)p, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void nv2a_reg_store32(volatile uint32_t *p, uint32_t v)
+{
+#if defined(_MSC_VER)
+    _InterlockedExchange((volatile long *)p, (long)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
 /* The vblank's handler is about to run, and whoever called it has read the
  * bits already: clear them now. The handler ends by acknowledging PCRTC and
  * spinning until PMC_INTR bit 24 drops -- left to the ack thread's next pass
@@ -1058,8 +1097,8 @@ void xbox_Nv2aVblankTaken(void)
     volatile uint32_t *nv = (volatile uint32_t *)
         ((uint8_t *)g_memory_offset + 0xFD000000u);
     vblank_set(0);
-    nv[0x000100 / 4] &= ~0x01000000u;             /* PMC_INTR_0: PCRTC */
-    nv[0x600100 / 4] &= ~0x00000001u;             /* PCRTC_INTR_0: vblank */
+    nv2a_reg_and32(&nv[0x000100 / 4], ~0x01000000u); /* PMC_INTR_0: PCRTC */
+    nv2a_reg_and32(&nv[0x600100 / 4], ~0x00000001u); /* PCRTC_INTR_0: vblank */
 }
 
 static int vblank_held(void)
@@ -1097,17 +1136,24 @@ static void nv2a_ack_flags(volatile uint32_t *regs)
             mask &= ~0x01000000u;
         if (vblank && NV2A_ACK[i].offset == 0x600100)
             mask &= ~0x00000001u;
-        if (*r & mask) {
-            *r &= ~mask;
+        if (mask && (nv2a_reg_load32(r) & mask)) {
+            nv2a_reg_and32(r, ~mask);
         }
     }
     for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
-        if ((*r & NV2A_IDLE[i].idle_mask) != NV2A_IDLE[i].idle_mask) {
-            *r |= NV2A_IDLE[i].idle_mask;
+        if ((nv2a_reg_load32(r) & NV2A_IDLE[i].idle_mask) != NV2A_IDLE[i].idle_mask) {
+            nv2a_reg_or32(r, NV2A_IDLE[i].idle_mask);
         }
     }
+}
+
+void xbox_Nv2aAckNonHeld(void)
+{
+    volatile uint32_t *regs = (volatile uint32_t *)
+        ((uint8_t *)g_memory_offset + 0xFD000000u);
+    nv2a_ack_flags(regs);
 }
 
 /* Busy/idle flags, on a thread of their own.
@@ -1145,9 +1191,9 @@ static void spin_ack_flush(void)
 {
     volatile uint32_t *pfb = (volatile uint32_t *)
         ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u + 0x100410u);
-    if (*pfb & 0x00010000u) {
+    if (nv2a_reg_load32(pfb) & 0x00010000u) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);  /* its pushbuffer writes first */
-        *pfb &= ~0x00010000u;
+        nv2a_reg_and32(pfb, ~0x00010000u);
     }
 }
 
@@ -1157,11 +1203,12 @@ void recomp_spin_wake(void)
         ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u);
     spin_ack_flush();
     nv2a_ack_flags(regs);
-    if (!__atomic_load_n(&s_hw_sleepers, __ATOMIC_RELAXED))
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s_hw_sleepers, __ATOMIC_SEQ_CST))
         return;
     /* Only wake the pushbuffer thread when DMA_PUT actually moved ahead of DMA_GET. */
-    if (*(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT) ==
-        *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET))
+    if (nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT)) ==
+        nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET)))
         return;
     pthread_mutex_lock(&s_hw_lock);
     s_hw_wakes++;
@@ -1171,12 +1218,13 @@ void recomp_spin_wake(void)
 
 void xbox_nv2a_kick_put(void)
 {
-    if (!__atomic_load_n(&s_hw_sleepers, __ATOMIC_RELAXED))
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s_hw_sleepers, __ATOMIC_SEQ_CST))
         return;
     volatile uint32_t *regs = (volatile uint32_t *)
         ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u);
-    if (*(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT) ==
-        *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET))
+    if (nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT)) ==
+        nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET)))
         return;
     pthread_mutex_lock(&s_hw_lock);
     s_hw_wakes++;
@@ -1188,16 +1236,17 @@ void recomp_spin_wake(void)
 {
     volatile uint32_t *pfb = (volatile uint32_t *)
         ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u + 0x100410u);
-    if (*pfb & 0x00010000u)
-        *pfb &= ~0x00010000u;
+    if (nv2a_reg_load32(pfb) & 0x00010000u)
+        nv2a_reg_and32(pfb, ~0x00010000u);
 }
 
 void xbox_nv2a_kick_put(void) { }
 #endif
 
-static void nv2a_thread_pause(int busy)
+static void nv2a_thread_pause(volatile uint32_t *regs, int busy)
 {
 #if defined(_WIN32)
+    (void)regs;
     (void)busy;
     Sleep(0);
 #else
@@ -1211,11 +1260,16 @@ static void nv2a_thread_pause(int busy)
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         pthread_mutex_lock(&s_hw_lock);
         seen = s_hw_wakes;
-        __atomic_add_fetch(&s_hw_sleepers, 1, __ATOMIC_RELAXED);
-        while (seen == s_hw_wakes)
-            if (pthread_cond_timedwait(&s_hw_cond, &s_hw_lock, &ts) != 0)
-                break;
-        __atomic_sub_fetch(&s_hw_sleepers, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s_hw_sleepers, 1, __ATOMIC_SEQ_CST);
+        /* Re-check DMA_PUT != DMA_GET after publishing s_hw_sleepers so a
+         * kickoff right before pause never stalls for the 1 ms timeout. */
+        if (nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT)) ==
+            nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET))) {
+            while (seen == s_hw_wakes)
+                if (pthread_cond_timedwait(&s_hw_cond, &s_hw_lock, &ts) != 0)
+                    break;
+        }
+        __atomic_sub_fetch(&s_hw_sleepers, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&s_hw_lock);
     }
 #endif
@@ -1294,7 +1348,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             static DWORD  last_put_ms;
             static uint32_t last_put;
             DWORD now_ms = GetTickCount();
-            uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+            uint32_t put = nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT));
             if (put != last_put || (now_ms - last_put_ms) > 2000) {
                 /* Survey the segment the title just submitted, once. */
                 {
@@ -1318,8 +1372,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      * guess. */
                     extern void nv2a_pb_resync(uint32_t);
                     static uint32_t get_written = 0xFFFFFFFFu;
-                    uint32_t get_now = *(volatile uint32_t *)
-                                       ((char *)regs + NV2A_USER_DMA_GET);
+                    uint32_t get_now = nv2a_reg_load32(
+                        (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET));
                     /* GET is ours to advance; if it is not what we last
                      * wrote, the title reset the ring. The first time, it is
                      * where D3D started the ring: walking from there rather
@@ -1347,7 +1401,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         }
                     }
                     /* Consumed: now the space before PUT may be reused. */
-                    *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET) = put;
+                    nv2a_reg_store32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET), put);
                     get_written = put;
                     /* Periodic, because what the title submits at init is not
                      * what it submits once it is drawing a menu, and the
@@ -1362,7 +1416,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     volatile uint32_t *get =
                         (volatile uint32_t *)((char *)regs
                                               + NV2A_USER_DMA_GET);
-                    *get = put;
+                    nv2a_reg_store32(get, put);
                 }
                 last_put = put; last_put_ms = now_ms;
                 /* GET as well as PUT. A title that stops submitting has either
@@ -1414,9 +1468,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         {
             /* Busy while the pushbuffer moves or has unread commands. */
             static uint32_t prev_put;
-            uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
-            uint32_t get = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
-            nv2a_thread_pause(put != prev_put || get != put);
+            uint32_t put = nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT));
+            uint32_t get = nv2a_reg_load32((volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET));
+            nv2a_thread_pause(regs, put != prev_put || get != put);
             prev_put = put;
         }
     }

@@ -249,10 +249,16 @@ static void irql_transition(KIRQL from, KIRQL to)
         if (!TryEnterCriticalSection(&g_dispatch_lock)) {
             int gil = xbox_gil_suspend();
             EnterCriticalSection(&g_dispatch_lock);
+            /* Publish dispatch ownership BEFORE reacquiring the GIL so
+             * gil_lock() sees xbox_thread_holds_dispatch() == 1 immediately
+             * and preempts the main thread without delay. */
+            t_dispatch_held = 1;
+            xbox_kernel_busy(1);
             xbox_gil_resume(gil);
+        } else {
+            t_dispatch_held = 1;
+            xbox_kernel_busy(1);
         }
-        t_dispatch_held = 1;
-        xbox_kernel_busy(1);
     } else if (from >= DISPATCH_LEVEL && to < DISPATCH_LEVEL) {
         xbox_kernel_busy(-1);
         t_dispatch_held = 0;

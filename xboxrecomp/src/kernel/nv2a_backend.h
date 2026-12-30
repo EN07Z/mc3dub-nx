@@ -232,4 +232,9 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
+/* Block until the GPU-written semaphore at `sem_va` reaches `target`
+ * ((int32_t)(*sem - target) >= 0) or `timeout_ms` elapses. Returns 1 if
+ * reached, 0 on timeout. Woken immediately by 0x1D70 semaphore releases. */
+int nv2a_pb_sem_wait(uint32_t sem_va, uint32_t target, uint32_t timeout_ms);
+
 #endif /* NV2A_BACKEND_H */

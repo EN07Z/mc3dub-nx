@@ -305,6 +305,31 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-30 — `r19-deko3d-freeze-fix` (Random Mid-Race Freeze & Multi-Core ARM64 Race Fixes)
+- **Forensic analysis of Switch hardware capture** (`2026123004592500-542F03566F62152524680D078376F64B.mp4`, Atlanta night race, 720p handheld 384 MHz):
+  - Froze cleanly between `0:44:73` and `0:45:14`: `GPU 78% → 0%`, Core 0 `64% → 4–7%` (sleeping/polling, NOT 100% spin and NOT dead), Core 1 `39% → 1%`, Core 2 `28% → 20–22%`, RAM `3.61 → 0.87 GB/s`.
+  - Audio autocorrelation on the 7+ seconds after the freeze (`max r = 0.41..0.44` across 20–4500 ms lags) proved continuous live non-repeating WMA music — ruling out GIL (`s_gil_cs`), `g_dispatch_lock`, APU, or Horizon OS deadlocks and pinpointing the freeze to D3D's GPU fence wait (`sub_004165A0` / `nv2a_pb_exec_run`).
+- **Root causes fixed**:
+  1. **`D3D::BlockOnTime` (`sub_004165A0`) + `nv2a_pb_exec_run` `DMA_GET` lag / live `NOP(5)` patch race / ARM64 memory ordering (`src/games/remix/recomp_manual.c`, `recomp_fast_nx.c`, `tools/opt_gen_nx.py`, `xboxrecomp/src/kernel/nv2a_pb_exec.c`, `xbox_memory_layout.c`)**:
+     - `nv2a_pb_exec_run()` only updated `*dma_get` every 64 headers (up to 20–50 KB behind Core 1's actual read cursor) with plain non-atomic stores/loads, letting Core 0's `sub_004165A0_gen` patch `NOP(5)` into pushbuffer RAM already passed by Core 1 (or torn `(0x40100, 0)` on weak-ordered ARM64) and sleep permanently in `KeWaitForSingleObject(dev+0x1DCC, INFINITE)`.
+     - Replaced `sub_004165A0`'s live-patch path with direct event-driven waiting (`nv2a_pb_sem_wait`, libnx `Mutex`+`CondVar` signaled with `__ATOMIC_SEQ_CST` on every `0x1D70` semaphore release; `MC3_FENCE_FIX=0` preserves original fallback).
+     - Updated `*dma_get` with `__ATOMIC_RELEASE` on every header/control word in `nv2a_pb_exec_run()`, added `__ATOMIC_ACQUIRE`/`__ATOMIC_RELEASE` across `DMA_PUT`, `DMA_GET`, `PATT_COLOR0` (`0xFD400B10`), `*s_sem_va`, and `sub_00416360`/`sub_004163C0`/`sub_00416470`, and added rate-limited diagnostics before any pushbuffer desync snap.
+  2. **VBlank priority-inversion stall (`recomp_manual.c`, `xbox_memory_layout.{h,c}`, `nv2a_pb_exec.c`)**:
+     - `sub_0041B250` (`D3D VBlank Handler`) spun in `loc_0041B300` waiting for `PMC_INTR_0` bit 24 to clear while holding GIL + `g_dispatch_lock` at priority `0x2B` on Core 2, starving `nv2a_flag_thread` (priority `0x3B`, Core 2).
+     - Called `xbox_Nv2aVblankTaken()` on entry to `sub_0041B250`, and exported `xbox_Nv2aAckNonHeld()` called from `trap_deliver_hooked` and `FLIP_STALL` wait loops.
+  3. **Cross-core ARM64 non-atomic RMW on NV2A interrupt registers (`xbox_memory_layout.c`, `nv2a_pb_exec.c`, `kernel_bridge.c`)**:
+     - Converted all concurrent RMWs on `PMC_INTR_0`, `PGRAPH_INTR`, `PCRTC_INTR_0`, and `0x100410` to atomic `__atomic_fetch_and`/`__atomic_fetch_or` (`_InterlockedAnd`/`_InterlockedOr` on MSVC).
+  4. **Unlocked `s_handle_table` race (`kernel_bridge.c`)**:
+     - Added spinlock `s_handle_lock` around `bridge_handle_token` / `bridge_take_handle` and atomic load/store in `bridge_read_handle` / `bridge_resolve_handle` (previously unsynchronized when called with GIL suspended).
+  5. **`irql_transition` dispatch ownership ordering (`kernel_hal.c`)**:
+     - Published `t_dispatch_held = 1; xbox_kernel_busy(1);` BEFORE `xbox_gil_resume(gil)` so `gil_lock()` immediately prioritizes dispatch holders.
+  6. **`bridge_RtlTryEnterCriticalSection` split shadow table (`kernel_bridge.c`)**:
+     - Removed separate `g_try_cs` table and routed ordinal 306 to `xbox_RtlEnterCriticalSectionIfFree()` sharing `kernel_rtl.c`'s `g_cs_table`.
+- **Verification**:
+  - Clean AArch64 Switch build (`mc3remix-nx.nro`, `33,468,239` B, SHA-256 `a6e119f65d5670f5707c5f4d6456b82da5959dad8f3ea69fd4f5911b0ad89e12`), staged at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r19-deko3d-freeze-fix\`.
+  - 145-second live Ryujinx run (`MC3_PERF=5`) through `rockstar.bik`, `sdlogo.bik`, `mc3intro.bik`, loading screen, and live 3D city flythrough with WMA music: `30.0 FPS`, `1,121 dr/f`, `D3D vblank handler: 60.0/s`, `main thread: 1% GIL wait (0 waits >50 ms)`, timer GIL wait `3 ms/s`, zero desyncs/stalls/timeouts across 3,558 flips and >3,072 NOP traps.
+  - Web installer `mc3remix-nx-installer/release/` + `manifest.json` updated and verified against both EUR and USA extracted discs (`test/verify_installer.mjs`).
+
 ### 2026-12-30 — `r18-deko3d-ctrl-flip` (Default Driving Face-Button Flip `A↔B`, `X↔Y`)
 - Wrapped `sub_00269720` (`ControllerMaps::Load`) and `sub_00276940` (`ControllerMap::SetDefault`) in `src/games/remix/recomp_fast_nx.c` (and added to `tools/opt_gen_nx.py`) to flip `dev == 6` face buttons (`0x40 ↔ 0x20` [A↔B], `0x80 ↔ 0x10` [X↔Y]) across driving action slots (`0..26`, `35..39`) while leaving `POPUP_*` (`27..34`) and menu controls on Switch `A=Accept / B=Back`. Controlled by `MC3_DRIVE_FLIP_FACE` (default ON unless `RECOMP_PAD_LAYOUT=position`).
 - Verified live in Ryujinx (`r57_r18_ctrl_flip`): `[CTRL] flipped driving A<->B, X<->Y across 6 presets (preset0: HB=0x20 WX=0x40 NITRO=0x10 LB=0x80)`.

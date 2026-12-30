@@ -220,6 +220,9 @@ void xbox_Nv2aVblankRelease(void);
 void xbox_Nv2aVblankDrop(void);
 /* Called by a project's wrapper around the title's vblank handler. */
 void xbox_Nv2aVblankTaken(void);
+/* Acknowledge non-held NV2A interrupt/status bits from the executor's wait loops
+ * so vblank/flush spins cannot stall behind a preempted flag thread. */
+void xbox_Nv2aAckNonHeld(void);
 /* Fast pushbuffer wake after DMA_PUT advances (no NV2A_ACK scan). */
 void xbox_nv2a_kick_put(void);
 

@@ -306,10 +306,19 @@ static __forceinline void call_icall_thiscall4(uint32_t target_va, uint32_t self
 }
 
 /* ============================================================================
- * 1. D3DDevice::KickOff (sub_004163C0) -- 1.59% self, 48/f
- *    Eliminates the 0x100410 write-combine flush spin loop that triggered
- *    recomp_spin_yield() ~12 times/frame on Switch Horizon OS.
+ * 1. D3D Pushbuffer Flush / KickOff (sub_00416360, sub_004163C0, sub_00416470)
+ *    Eliminates the 0x100410 write-combine flush spin loops and ensures strict
+ *    AArch64 release/seq_cst ordering before publishing DMA_PUT to Core 1.
  * ============================================================================ */
+FAST_HOT void sub_00416360(void)
+{
+    uint32_t d = MEM32(0x422D78u);
+    uint32_t regs = MEM32(d + 0x1C28u);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_fetch_and((volatile uint32_t *)XBOX_PTR(regs + 0x100410u), ~0x10000u, __ATOMIC_SEQ_CST);
+    g_esp += 4u;
+}
+
 FAST_HOT void sub_004163C0(void)
 {
     uint32_t dev = g_ecx;
@@ -319,10 +328,9 @@ FAST_HOT void sub_004163C0(void)
     if (__builtin_expect((flags & 0x2000u) == 0u, 1)) {
         uint32_t d = MEM32(0x422D78u);
         uint32_t regs = MEM32(d + 0x1C28u);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        *(volatile uint32_t *)XBOX_PTR(regs + 0x100410u) &= ~0x10000u;
+        __atomic_fetch_and((volatile uint32_t *)XBOX_PTR(regs + 0x100410u), ~0x10000u, __ATOMIC_RELEASE);
         uint32_t user = MEM32(dev + 0x1C20u);
-        *(volatile uint32_t *)XBOX_PTR(user + 0x40u) = (put & 0xFFFFFFFu);
+        __atomic_store_n((volatile uint32_t *)XBOX_PTR(user + 0x40u), (put & 0xFFFFFFFu), __ATOMIC_RELEASE);
         xbox_nv2a_kick_put();
         if (__builtin_expect(MEM32(0x4228D0u) != 0u, 0)) {
             do {
@@ -334,11 +342,31 @@ FAST_HOT void sub_004163C0(void)
         uint32_t p = MEM32(dev) & 0xFFFFFFFu;
         uint32_t user = 0x422880u;
         MEM32(dev + 0x1C20u) = user;
-        MEM32(user + 0x40u) = p;
-        MEM32(user + 0x44u) = p;
+        __atomic_store_n((volatile uint32_t *)XBOX_PTR(user + 0x40u), p, __ATOMIC_RELEASE);
+        __atomic_store_n((volatile uint32_t *)XBOX_PTR(user + 0x44u), p, __ATOMIC_RELEASE);
         uint32_t sem = MEM32(dev + 0x30u);
-        MEM32(sem) = MEM32(dev + 0x2Cu) - 2u;
+        __atomic_store_n((volatile uint32_t *)XBOX_PTR(sem), MEM32(dev + 0x2Cu) - 2u, __ATOMIC_RELEASE);
         MEM32(dev + 0x1DE4u) = MEM32(dev + 0x2478u);
+    }
+    g_esp += 4u;
+}
+
+FAST_HOT void sub_00416470(void)
+{
+    uint32_t dev = g_ecx;
+    uint32_t flags = MEM32(dev + 8u);
+    uint32_t put = (flags & 4u) ? MEM32(dev + 0x770u) : MEM32(dev);
+
+    if (__builtin_expect((flags & 0x2000u) == 0u, 1)) {
+        uint32_t d = MEM32(0x422D78u);
+        uint32_t regs = MEM32(d + 0x1C28u);
+        __atomic_fetch_and((volatile uint32_t *)XBOX_PTR(regs + 0x100410u), ~0x10000u, __ATOMIC_RELEASE);
+        uint32_t user = MEM32(dev + 0x1C20u);
+        __atomic_store_n((volatile uint32_t *)XBOX_PTR(user + 0x40u), (put & 0xFFFFFFFu), __ATOMIC_RELEASE);
+        xbox_nv2a_kick_put();
+        do {
+            call_cdecl0(sub_004126A0);
+        } while (g_eax != 0u);
     }
     g_esp += 4u;
 }

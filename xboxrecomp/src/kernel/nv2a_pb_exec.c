@@ -4258,15 +4258,141 @@ void nv2a_pb_trap_unlock(void)
     InterlockedExchange(&s_trap_lock, 0);
 }
 
+/* Atomic 32-bit helpers for shared NV2A interrupt/pushbuffer registers. */
+static inline void pb_reg_and32(volatile uint32_t *p, uint32_t mask)
+{
+#if defined(_MSC_VER)
+    _InterlockedAnd((volatile long *)p, (long)mask);
+#else
+    __atomic_fetch_and(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static inline void pb_reg_or32(volatile uint32_t *p, uint32_t mask)
+{
+#if defined(_MSC_VER)
+    _InterlockedOr((volatile long *)p, (long)mask);
+#else
+    __atomic_fetch_or(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static inline uint32_t pb_reg_load32(const volatile uint32_t *p)
+{
+#if defined(_MSC_VER)
+    return (uint32_t)_InterlockedOr((volatile long *)p, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void pb_reg_store32(volatile uint32_t *p, uint32_t v)
+{
+#if defined(_MSC_VER)
+    _InterlockedExchange((volatile long *)p, (long)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+/* Event-driven GPU semaphore wakeup for D3D::BlockOnTime (0x1D70 releases).
+ * Eliminates both the live pushbuffer NOP(5) patch race and 200 us polling. */
+static volatile int s_sem_waiters;
+#ifdef __SWITCH__
+static Mutex   s_sem_mtx;
+static CondVar s_sem_cv;
+#else
+static INIT_ONCE          s_sem_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION   s_sem_cs;
+static CONDITION_VARIABLE s_sem_cv;
+static BOOL CALLBACK sem_sync_init(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&s_sem_cs);
+    InitializeConditionVariable(&s_sem_cv);
+    return TRUE;
+}
+#endif
+
+static inline void nv2a_pb_sem_notify(uint32_t val)
+{
+    (void)val;
+#if defined(_MSC_VER)
+    MemoryBarrier();
+    if (InterlockedCompareExchange((volatile LONG *)&s_sem_waiters, 0, 0) > 0) {
+        InitOnceExecuteOnce(&s_sem_once, sem_sync_init, NULL, NULL);
+        EnterCriticalSection(&s_sem_cs);
+        WakeAllConditionVariable(&s_sem_cv);
+        LeaveCriticalSection(&s_sem_cs);
+    }
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_sem_waiters, __ATOMIC_SEQ_CST) > 0) {
+#ifdef __SWITCH__
+        mutexLock(&s_sem_mtx);
+        condvarWakeAll(&s_sem_cv);
+        mutexUnlock(&s_sem_mtx);
+#else
+        InitOnceExecuteOnce(&s_sem_once, sem_sync_init, NULL, NULL);
+        EnterCriticalSection(&s_sem_cs);
+        WakeAllConditionVariable(&s_sem_cv);
+        LeaveCriticalSection(&s_sem_cs);
+#endif
+    }
+#endif
+}
+
+int nv2a_pb_sem_wait(uint32_t sem_va, uint32_t target, uint32_t timeout_ms)
+{
+    volatile uint32_t *sem = (volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + sem_va);
+    uint32_t cur = pb_reg_load32(sem);
+    if ((int32_t)(cur - target) >= 0)
+        return 1;
+#ifdef __SWITCH__
+    mutexLock(&s_sem_mtx);
+    __atomic_add_fetch(&s_sem_waiters, 1, __ATOMIC_SEQ_CST);
+    cur = __atomic_load_n(sem, __ATOMIC_SEQ_CST);
+    if ((int32_t)(cur - target) < 0) {
+        condvarWaitTimeout(&s_sem_cv, &s_sem_mtx, (u64)timeout_ms * 1000000ull);
+        cur = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+    }
+    __atomic_sub_fetch(&s_sem_waiters, 1, __ATOMIC_SEQ_CST);
+    mutexUnlock(&s_sem_mtx);
+    return (int32_t)(cur - target) >= 0;
+#else
+    InitOnceExecuteOnce(&s_sem_once, sem_sync_init, NULL, NULL);
+    EnterCriticalSection(&s_sem_cs);
+#if defined(_MSC_VER)
+    InterlockedIncrement((volatile LONG *)&s_sem_waiters);
+    MemoryBarrier();
+    cur = pb_reg_load32(sem);
+#else
+    __atomic_add_fetch(&s_sem_waiters, 1, __ATOMIC_SEQ_CST);
+    cur = __atomic_load_n(sem, __ATOMIC_SEQ_CST);
+#endif
+    if ((int32_t)(cur - target) < 0) {
+        SleepConditionVariableCS(&s_sem_cv, &s_sem_cs, timeout_ms);
+        cur = pb_reg_load32(sem);
+    }
+#if defined(_MSC_VER)
+    InterlockedDecrement((volatile LONG *)&s_sem_waiters);
+#else
+    __atomic_sub_fetch(&s_sem_waiters, 1, __ATOMIC_SEQ_CST);
+#endif
+    LeaveCriticalSection(&s_sem_cs);
+    return (int32_t)(cur - target) >= 0;
+#endif
+}
+
 /* Under the lock, after a handler call that found NSOURCE set: that is the
  * trap acknowledged, so clear what the write-1-to-clear would have. */
 void nv2a_pb_trap_taken(void)
 {
     volatile uint32_t *nv = (volatile uint32_t *)
         ((uint8_t *)xbox_GetMemoryOffset() + 0xFD000000u);
-    nv[0x400108 / 4] = 0;              /* NSOURCE */
-    nv[0x400100 / 4] &= ~1u;           /* PGRAPH_INTR */
-    nv[0x000100 / 4] &= ~0x1000u;      /* PMC_INTR_0: PGRAPH */
+    pb_reg_store32(&nv[0x400108 / 4], 0);       /* NSOURCE */
+    pb_reg_and32(&nv[0x400100 / 4], ~1u);       /* PGRAPH_INTR */
+    pb_reg_and32(&nv[0x000100 / 4], ~0x1000u);  /* PMC_INTR_0: PGRAPH */
     InterlockedExchange(&s_trap_taken, 1);
     SetEvent(driver_event());
 }
@@ -4285,22 +4411,26 @@ static void trap_deliver_hooked(volatile uint32_t *nv, uint32_t method,
     while (InterlockedCompareExchange(&s_trap_lock, 1, 0) != 0)
         Sleep(0);
     InterlockedExchange(&s_trap_taken, 0);
-    nv[0x400704 / 4] = method | (subch << 16);    /* TRAPPED_ADDR */
-    nv[0x400708 / 4] = param;                      /* TRAPPED_DATA */
-    nv[0x400108 / 4] = 1;                          /* NSOURCE */
-    nv[0x400100 / 4] |= 1;                         /* PGRAPH_INTR */
-    nv[0x000100 / 4] |= 0x1000;                    /* PMC_INTR_0: PGRAPH */
+    pb_reg_store32(&nv[0x400704 / 4], method | (subch << 16)); /* TRAPPED_ADDR */
+    pb_reg_store32(&nv[0x400708 / 4], param);                  /* TRAPPED_DATA */
+    pb_reg_store32(&nv[0x400108 / 4], 1);                      /* NSOURCE */
+    pb_reg_or32(&nv[0x400100 / 4], 1u);                        /* PGRAPH_INTR */
+    pb_reg_or32(&nv[0x000100 / 4], 0x1000u);                   /* PMC_INTR_0: PGRAPH */
     InterlockedExchange(&s_trap_lock, 0);
     xbox_set_irq_line(3, 1);
     /* PGRAPH stalls until the driver has taken the trap, however long. */
     while (!InterlockedCompareExchange(&s_trap_taken, 0, 0)) {
+        /* Keep acknowledging non-held bits (e.g. vblank PMC bit 24) while
+         * waiting here, so D3D's vblank DPC at high priority on Core 2 cannot
+         * starve nv2a_flag_thread and deadlock against this trap delivery. */
+        xbox_Nv2aAckNonHeld();
         /* Level, like the hardware: asserted until taken. The ack thread may
          * have read "not held" just before the hold went up and cleared the
          * bits after; under the lock, so a taken trap is never re-raised. */
         if (InterlockedCompareExchange(&s_trap_lock, 1, 0) == 0) {
             if (!InterlockedCompareExchange(&s_trap_taken, 0, 0)) {
-                nv[0x400100 / 4] |= 1;
-                nv[0x000100 / 4] |= 0x1000;
+                pb_reg_or32(&nv[0x400100 / 4], 1u);
+                pb_reg_or32(&nv[0x000100 / 4], 0x1000u);
             }
             InterlockedExchange(&s_trap_lock, 0);
         }
@@ -4608,12 +4738,23 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
 
     while (get != put) {
         uint32_t w;
+        /* Keep DMA_GET current on every packet/control word (store-release):
+         * throttling DMA_GET updates let D3D see a stale GET behind Core 1's
+         * actual read cursor, risking live pushbuffer patches behind GET. */
+        pb_reg_store32(dma_get, get);
         if (get >= PB_RAM_BYTES) {
+            static unsigned desync_n;
+            if (++desync_n <= 16)
+                fprintf(stderr, "  [PB] exec_run desync: get=0x%08X >= RAM (put=0x%08X)\n", get, put);
             get = put;
             break;
         }
         w = *(const uint32_t *)(mem + (0x80000000u | get));
         if (++words > 0x400000u || unknown > 64u) {
+            static unsigned desync_n;
+            if (++desync_n <= 16)
+                fprintf(stderr, "  [PB] exec_run desync: words=%u unknown=%u at get=0x%08X w=0x%08X (put=0x%08X)\n",
+                        words, unknown, get, w, put);
             get = put;
             break;
         }
@@ -4622,7 +4763,13 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
         /* Control words (jump / call / return). */
         if ((w & 0xE0000003u) == 0x20000000u) {
             uint32_t target = w & 0x1FFFFFFCu;
-            if (target >= PB_RAM_BYTES) { get = put; break; }
+            if (target >= PB_RAM_BYTES) {
+                static unsigned desync_n;
+                if (++desync_n <= 16)
+                    fprintf(stderr, "  [PB] exec_run bad old-jump 0x%08X (w=0x%08X at 0x%08X, put=0x%08X)\n",
+                            target, w, (get - 4u) & PB_PHYS_MASK, put);
+                get = put; break;
+            }
             get = target;
             jumps++;
             continue;
@@ -4631,14 +4778,26 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
             uint32_t lo2 = w & 3u;
             if (lo2 == 1u) {
                 uint32_t target = w & 0xFFFFFFFCu;
-                if (target >= PB_RAM_BYTES) { get = put; break; }
+                if (target >= PB_RAM_BYTES) {
+                    static unsigned desync_n;
+                    if (++desync_n <= 16)
+                        fprintf(stderr, "  [PB] exec_run bad jump 0x%08X (w=0x%08X at 0x%08X, put=0x%08X)\n",
+                                target, w, (get - 4u) & PB_PHYS_MASK, put);
+                    get = put; break;
+                }
                 get = target;
                 jumps++;
                 continue;
             }
             if (lo2 == 2u) {
                 uint32_t target = w & 0xFFFFFFFCu;
-                if (target >= PB_RAM_BYTES) { get = put; break; }
+                if (target >= PB_RAM_BYTES) {
+                    static unsigned desync_n;
+                    if (++desync_n <= 16)
+                        fprintf(stderr, "  [PB] exec_run bad call 0x%08X (w=0x%08X at 0x%08X, put=0x%08X)\n",
+                                target, w, (get - 4u) & PB_PHYS_MASK, put);
+                    get = put; break;
+                }
                 ret = get;
                 in_call = 1;
                 get = target;
@@ -4667,8 +4826,6 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
             int noninc = (w & 0xE0000000u) == 0x40000000u;
             unknown = 0;
             headers++;
-            if ((headers & 63u) == 0u)
-                *dma_get = get;
             if (count == 0u)
                 continue;
 
@@ -4799,21 +4956,23 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
                         get = next_get; words += 1u; continue;
                     }
                     if (method == 0x0100u && count == 1u) {
-                        uint32_t p = params[0];
+                        uint32_t p = pb_reg_load32((const volatile uint32_t *)&params[0]);
                         s_reg[slot] = p;
+                        pb_reg_store32(dma_get, next_get);
                         if (p != 0u) {
-                            *dma_get = get;
                             nv2a_pb_exec_method(0u, 0x0100u, p);
                         }
                         get = next_get; words += 1u; continue;
                     }
                     if (method == 0x1D70u && count == 1u) {
                         uint32_t p = params[0];
-                        *dma_get = get;
+                        pb_reg_store32(dma_get, next_get);
                         s_reg[slot] = p;
                         s_vtx_epoch++;
-                        if (s_sem_va)
-                            *(volatile uint32_t *)((uint8_t *)mem + s_sem_va) = p;
+                        if (s_sem_va) {
+                            pb_reg_store32((volatile uint32_t *)((uint8_t *)mem + s_sem_va), p);
+                            nv2a_pb_sem_notify(p);
+                        }
                         get = next_get; words += 1u; continue;
                     }
                     if (method >= NV097_SET_TRANSFORM_CONSTANT &&
@@ -4919,7 +5078,7 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
             }
 
             /* 3. Cold / mixed / non-subch0 fallback (rare: clear, flip, surface, blit, immediate). */
-            *dma_get = get;
+            pb_reg_store32(dma_get, get);
             for (uint32_t i = 0; i < count && get < PB_RAM_BYTES; i++) {
                 uint32_t m = noninc ? method : (method + i * 4u);
                 uint32_t p = *(const uint32_t *)(mem + (0x80000000u | get));
@@ -4927,7 +5086,7 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
                     s_reg[(m & 0x1FFCu) >> 2] = p;
                 } else {
                     if (subch == 0u && (m == 0x0100u || m == 0x0130u || m == 0x1D70u))
-                        *dma_get = get;
+                        pb_reg_store32(dma_get, get);
                     nv2a_pb_exec_method(subch, m, p);
                 }
                 get = (get + 4u) & PB_PHYS_MASK;
@@ -4936,7 +5095,7 @@ int nv2a_pb_exec_run(const uint8_t *mem, uint32_t *io_get, uint32_t put,
         }
     }
 
-    *dma_get = get;
+    pb_reg_store32(dma_get, get);
     *io_get = get;
     *io_ret = ret;
     *io_in_call = in_call;
@@ -5097,7 +5256,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_vtx_epoch++;
     if (method == 0x1D70 && s_sem_va) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-        *(volatile uint32_t *)(mem + s_sem_va) = param;
+        pb_reg_store32((volatile uint32_t *)(mem + s_sem_va), param);
+        nv2a_pb_sem_notify(param);
         return;
     }
     /* The pattern object's SET_MONOCHROME_COLOR0 (0x0310) latches into
@@ -5136,12 +5296,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             return;
         }
         xbox_Nv2aHoldInterrupts(1);
-        nv[0x400704 / 4] = method | (subch << 16);    /* TRAPPED_ADDR */
-        nv[0x400708 / 4] = param;                      /* TRAPPED_DATA */
-        nv[0x400108 / 4] = 1;                          /* NSOURCE */
-        nv[0x400720 / 4] = 2;                          /* FIFO: sentinel */
-        nv[0x400100 / 4] |= 1;                         /* PGRAPH_INTR */
-        nv[0x000100 / 4] |= 0x1000;                    /* PMC_INTR_0: PGRAPH */
+        pb_reg_store32(&nv[0x400704 / 4], method | (subch << 16)); /* TRAPPED_ADDR */
+        pb_reg_store32(&nv[0x400708 / 4], param);                  /* TRAPPED_DATA */
+        pb_reg_store32(&nv[0x400108 / 4], 1);                      /* NSOURCE */
+        pb_reg_store32(&nv[0x400720 / 4], 2);                      /* FIFO: sentinel */
+        pb_reg_or32(&nv[0x400100 / 4], 1u);                        /* PGRAPH_INTR */
+        pb_reg_or32(&nv[0x000100 / 4], 0x1000u);                   /* PMC_INTR_0: PGRAPH */
         xbox_set_irq_line(3, 1);
         /* Entered: the handler writes 0 over the sentinel first thing, then
          * reads the status. Done: it writes 1 on the way out -- but with the
@@ -5155,12 +5315,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * frame that way, whenever the ISR was held off by a raised IRQL for
          * more than a moment). So wait as long as it takes, and only say so
          * when it is taking suspiciously long. */
-        while (nv[0x400720 / 4] == 2) {
+        while (pb_reg_load32(&nv[0x400720 / 4]) == 2) {
+            xbox_Nv2aAckNonHeld();
             /* Level, like the hardware: asserted until taken. Re-asserting
              * also closes the window where the ack thread read "not held" a
              * moment before the hold went up and cleared the bits after. */
-            nv[0x400100 / 4] |= 1;
-            nv[0x000100 / 4] |= 0x1000;
+            pb_reg_or32(&nv[0x400100 / 4], 1u);
+            pb_reg_or32(&nv[0x000100 / 4], 0x1000u);
             if (GetTickCount64() > give_up) {
                 fprintf(stderr, "  [PB] NOP(%u) trap still pending after 2 s "
                         "(PMC_INTR %08X EN %08X)\n", param, nv[0x100 / 4],
@@ -5177,7 +5338,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * again -- thousands of times per trap in NFSU2, until D3D's flip
          * targets were millions of vblanks ahead and PersistDisplay, which
          * waits for the pending flips to retire, never returned. */
-        nv[0x000100 / 4] &= ~0x1000u;
+        pb_reg_and32(&nv[0x000100 / 4], ~0x1000u);
         xbox_set_irq_line(3, 0);
         if (nv[0x400720 / 4] != 2) {
             ULONGLONG grace = GetTickCount64() + 2;
@@ -5198,17 +5359,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                         xbox_IrqlRaisedCount());
             }
         }
-        nv[0x400100 / 4] &= ~1u;
-        nv[0x400108 / 4] = 0;
-        nv[0x000100 / 4] &= ~0x1000u;
-        nv[0x400720 / 4] = 1;
+        pb_reg_and32(&nv[0x400100 / 4], ~1u);
+        pb_reg_store32(&nv[0x400108 / 4], 0);
+        pb_reg_and32(&nv[0x000100 / 4], ~0x1000u);
+        pb_reg_store32(&nv[0x400720 / 4], 1);
         xbox_set_irq_line(3, 0);
         xbox_Nv2aHoldInterrupts(0);
         return;
     }
     if (subch != 0 && method == 0x0310) {
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-        *(volatile uint32_t *)(mem + 0xFD400B10u) = param;
+        pb_reg_store32((volatile uint32_t *)(mem + 0xFD400B10u), param);
         return;
     }
     if (!inited) {
@@ -5395,6 +5556,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * gone by. */
             ULONGLONG give_up = GetTickCount64() + 250;
             for (;;) {
+                xbox_Nv2aAckNonHeld();
                 flip_apply_retired();
                 if (s_gpu.flip_read != s_gpu.flip_write)
                     break;

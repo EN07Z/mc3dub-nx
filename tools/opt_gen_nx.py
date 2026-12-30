@@ -31,7 +31,9 @@ import sys
 
 # Functions natively implemented in src/games/remix/recomp_fast_nx.c.
 NATIVE_OVERRIDES = {
-    "sub_004163C0",  # D3DDevice::KickOff (eliminates 0x100410 spin + GIL yields)
+    "sub_00416360",  # D3D::WriteCombineFlush (atomic seq_cst fence, no 0x100410 spin)
+    "sub_004163C0",  # D3DDevice::KickOff (release-ordered DMA_PUT, no 0x100410 spin)
+    "sub_00416470",  # D3DDevice::KickOffAndDrain (release-ordered DMA_PUT, no 0x100410 spin)
     "sub_002DAE60",  # MSVC _ftol2
     "sub_0041A2C0",  # cvttss2si
     "sub_000E8F30",  # array getter

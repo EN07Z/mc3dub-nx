@@ -3181,8 +3181,13 @@ static void kernel_vblank_tick(void)
         return;
 
     xbox_Nv2aVblankHold();       /* until the DPC has read them */
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+#if defined(_MSC_VER)
+    _InterlockedOr((volatile long *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0), (long)NV2A_PCRTC_INTR_VBLANK);
+    _InterlockedOr((volatile long *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0),   (long)NV2A_PMC_INTR_PCRTC);
+#else
+    __atomic_fetch_or((volatile uint32_t *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0), NV2A_PCRTC_INTR_VBLANK, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or((volatile uint32_t *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0),   NV2A_PMC_INTR_PCRTC,    __ATOMIC_ACQ_REL);
+#endif
 
     {
         static unsigned n;
@@ -3828,18 +3833,56 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
 #define BRIDGE_HANDLE_MASK 0x00FFFFFFu
 #define BRIDGE_HANDLE_MAX  16384
 static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
+static volatile LONG s_handle_lock;
+
+static inline void handle_table_lock(void)
+{
+    while (InterlockedCompareExchange(&s_handle_lock, 1, 0) != 0)
+        ;
+}
+
+static inline void handle_table_unlock(void)
+{
+    InterlockedExchange(&s_handle_lock, 0);
+}
+
+static inline HANDLE handle_slot_load(uint32_t i)
+{
+#if defined(_MSC_VER)
+    return *(volatile HANDLE *)&s_handle_table[i];
+#else
+    return __atomic_load_n(&s_handle_table[i], __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void handle_slot_store(uint32_t i, HANDLE h)
+{
+#if defined(_MSC_VER)
+    InterlockedExchangePointer((PVOID volatile *)&s_handle_table[i], (PVOID)h);
+#else
+    __atomic_store_n(&s_handle_table[i], h, __ATOMIC_RELEASE);
+#endif
+}
 
 static uint32_t bridge_handle_token(HANDLE h)
 {
     int i;
     if (!h || h == INVALID_HANDLE_VALUE) return 0;
-    for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
-        if (s_handle_table[i] == h) return BRIDGE_HANDLE_TAG | (uint32_t)i;
-    for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
-        if (s_handle_table[i] == NULL) {
-            s_handle_table[i] = h;
+    handle_table_lock();
+    for (i = 1; i < BRIDGE_HANDLE_MAX; i++) {
+        if (s_handle_table[i] == h) {
+            handle_table_unlock();
             return BRIDGE_HANDLE_TAG | (uint32_t)i;
         }
+    }
+    for (i = 1; i < BRIDGE_HANDLE_MAX; i++) {
+        if (s_handle_table[i] == NULL) {
+            handle_slot_store((uint32_t)i, h);
+            handle_table_unlock();
+            return BRIDGE_HANDLE_TAG | (uint32_t)i;
+        }
+    }
+    handle_table_unlock();
     fprintf(stderr, "  [BRIDGE] handle table full\n");
     return 0;
 }
@@ -3857,7 +3900,7 @@ static HANDLE bridge_read_handle(uint32_t va)
     uint32_t token = BRIDGE_MEM32(va);
     if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
         uint32_t i = token & BRIDGE_HANDLE_MASK;
-        return (i > 0 && i < BRIDGE_HANDLE_MAX) ? s_handle_table[i] : NULL;
+        return (i > 0 && i < BRIDGE_HANDLE_MAX) ? handle_slot_load(i) : NULL;
     }
     /* Untagged value: synthetic/dummy handle -- pass through unchanged. */
     return (HANDLE)(uintptr_t)token;
@@ -3880,7 +3923,7 @@ static HANDLE bridge_resolve_handle(uint32_t token)
 {
     if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
         uint32_t i = token & BRIDGE_HANDLE_MASK;
-        return (i > 0 && i < BRIDGE_HANDLE_MAX) ? s_handle_table[i] : NULL;
+        return (i > 0 && i < BRIDGE_HANDLE_MAX) ? handle_slot_load(i) : NULL;
     }
     /* Pseudo-handles (NtCurrentProcess() = -1, NtCurrentThread() = -2) are
      * negative. Zero-extending them on a 64-bit host yields 0x00000000FFFFFFFE,
@@ -3897,8 +3940,11 @@ static HANDLE bridge_take_handle(uint32_t token)
     if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
         uint32_t i = token & BRIDGE_HANDLE_MASK;
         if (i > 0 && i < BRIDGE_HANDLE_MAX) {
-            HANDLE h = s_handle_table[i];
-            s_handle_table[i] = NULL;
+            HANDLE h;
+            handle_table_lock();
+            h = s_handle_table[i];
+            handle_slot_store(i, NULL);
+            handle_table_unlock();
             return h;
         }
     }
@@ -7035,62 +7081,9 @@ static void bridge_RtlUshortByteSwap(void)
 }
 
 /* ── Rtl Critical sections (ordinals 278, 295, 306) ─────────
- * 277/294 (plain Enter/Leave) are routed via the xbox_Rtl* wrappers already.
- *
- * TryEnter cannot reuse xbox_cs_shadow (it is private to kernel_rtl.c), so it
- * keeps its own keyed host-lock table: guest critical-section address -> host
- * CRITICAL_SECTION, created and probed under a guard.  Only the try path uses
- * it, so entering with Try and leaving with LeaveCriticalSection are both
- * routed at the shadow level and stay consistent on the host side. */
-
-#define BRIDGE_TRY_CS_SLOTS 512
-
-typedef struct {
-    uint32_t key;             /* guest critical section; 0 means free */
-    int      ready;
-    CRITICAL_SECTION cs;
-} BRIDGE_TRY_CS_SLOT;
-
-static BRIDGE_TRY_CS_SLOT g_try_cs[BRIDGE_TRY_CS_SLOTS];
-static CRITICAL_SECTION g_try_cs_guard;
-static int g_try_cs_guard_ready;
-
-static void bridge_try_cs_init_guard(void)
-{
-    /* First call in practice comes from the title's main thread during setup;
-     * a second InitializeCriticalSection on the same object is benign. */
-    if (!g_try_cs_guard_ready) {
-        InitializeCriticalSection(&g_try_cs_guard);
-        g_try_cs_guard_ready = 1;
-    }
-}
-
-static CRITICAL_SECTION *bridge_try_cs_shadow(uint32_t guest)
-{
-    size_t home, i;
-
-    bridge_try_cs_init_guard();
-    EnterCriticalSection(&g_try_cs_guard);
-    home = (size_t)((guest >> 4) % BRIDGE_TRY_CS_SLOTS);
-    for (i = 0; i < BRIDGE_TRY_CS_SLOTS; i++) {
-        BRIDGE_TRY_CS_SLOT *slot = &g_try_cs[(home + i) % BRIDGE_TRY_CS_SLOTS];
-        if (slot->key == guest) {
-            LeaveCriticalSection(&g_try_cs_guard);
-            return &slot->cs;
-        }
-        if (slot->key == 0) {
-            if (!slot->ready) {
-                InitializeCriticalSection(&slot->cs);
-                slot->ready = 1;
-            }
-            slot->key = guest;
-            LeaveCriticalSection(&g_try_cs_guard);
-            return &slot->cs;
-        }
-    }
-    LeaveCriticalSection(&g_try_cs_guard);
-    return NULL;
-}
+ * 277/294 (plain Enter/Leave) and 306 (TryEnter) all share kernel_rtl.c's
+ * unified g_cs_table via xbox_RtlEnterCriticalSectionIfFree so TryEnter +
+ * Leave always operate on the exact same host mutex. */
 
 /* 278: VOID RtlEnterCriticalSectionAndRegion(PRTL_CRITICAL_SECTION) */
 static void bridge_RtlEnterCriticalSectionAndRegion(void)
@@ -7109,9 +7102,10 @@ static void bridge_RtlLeaveCriticalSectionAndRegion(void)
 /* 306: BOOLEAN RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION) */
 static void bridge_RtlTryEnterCriticalSection(void)
 {
-    CRITICAL_SECTION *cs = bridge_try_cs_shadow(STACK_ARG(0));
-    if (!cs) { g_eax = 0; return; }
-    g_eax = TryEnterCriticalSection(cs) ? 1 : 0;
+    extern BOOL xbox_RtlEnterCriticalSectionIfFree(PRTL_CRITICAL_SECTION cs);
+    uint32_t cs_va = STACK_ARG(0);
+    if (!cs_va) { g_eax = 0; return; }
+    g_eax = xbox_RtlEnterCriticalSectionIfFree((PRTL_CRITICAL_SECTION)XBOX_TO_NATIVE(cs_va)) ? 1 : 0;
 }
 
 /* ── Rtl Misc stubs (ordinals 288, 297, 319, 321) ─────────── */
