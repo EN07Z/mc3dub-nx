@@ -82,11 +82,19 @@ static inline uint64_t dk_game_vs_vp_key(const uint32_t (*prog)[4],
 }
 
 /* Game fragment shader keys:
- *   dk_game_fs_key:       fast Early-Z variant (no alpha-test discard / no signed-blend)
- *   dk_game_fs_atest_key: full variant with alpha-test discard and signed-blend */
+ *   dk_game_fs_key:       fast Early-Z variant (no alpha-test discard, no signed-blend)
+ *   dk_game_fs_atez_key:  Early-Z + branchless alpha-test (dw==0 && st==0, no signed-blend)
+ *   dk_game_fs_atest_key: Late-Z + branchless alpha-test (dw==1 || st==1, no signed-blend)
+ *   dk_game_fs_sgn_key:   Early-Z + branchless alpha-test + signed-blend two-pass */
 static inline uint64_t dk_game_fs_key(const void *psh_key, size_t psh_key_size)
 {
     uint64_t h = dk_fnv1a64(DK_FNV64_BASIS, "game:fs:", 8);
+    return dk_fnv1a64(h, psh_key, psh_key_size);
+}
+
+static inline uint64_t dk_game_fs_atez_key(const void *psh_key, size_t psh_key_size)
+{
+    uint64_t h = dk_fnv1a64(DK_FNV64_BASIS, "game:fs:atez:", 13);
     return dk_fnv1a64(h, psh_key, psh_key_size);
 }
 
@@ -96,8 +104,15 @@ static inline uint64_t dk_game_fs_atest_key(const void *psh_key, size_t psh_key_
     return dk_fnv1a64(h, psh_key, psh_key_size);
 }
 
+static inline uint64_t dk_game_fs_sgn_key(const void *psh_key, size_t psh_key_size)
+{
+    uint64_t h = dk_fnv1a64(DK_FNV64_BASIS, "game:fs:sgn:", 12);
+    return dk_fnv1a64(h, psh_key, psh_key_size);
+}
+
 /* ── Fixed-pass shader names ───────────────────────────────────────── */
 #define DK_SH_VS_FULLSCREEN    "fixed:vs_fullscreen"
+#define DK_SH_VS_PRESENT       "fixed:vs_present"
 #define DK_SH_FS_COLOR_TO_DEPTH "fixed:fs_color_to_depth"
 #define DK_SH_FS_ZCONV         "fixed:fs_zconv"
 #define DK_SH_FS_MOVIE_YUV     "fixed:fs_movie_yuv"

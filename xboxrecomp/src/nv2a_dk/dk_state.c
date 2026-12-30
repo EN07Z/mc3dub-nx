@@ -174,15 +174,30 @@ void dk_state_from_regs(const uint32_t *r,
     ds->depthTestEnable = (has_depth && depth_en) ? 1 : 0;
     ds->depthWriteEnable = (has_depth && depth_wr) ? 1 : 0;
     ds->depthCompareOp = dk_conv_compare(depth_func ? depth_func : 0x203u);
-    ds->stencilTestEnable = (has_depth && sten_en) ? 1 : 0;
-    ds->stencilFrontCompareOp = dk_conv_compare(sten_func ? sten_func : 0x207u);
-    ds->stencilFrontFailOp = dk_conv_stencil_op(sten_op_f ? sten_op_f : 0x1E00u);
-    ds->stencilFrontDepthFailOp = dk_conv_stencil_op(sten_op_z ? sten_op_z : 0x1E00u);
-    ds->stencilFrontPassOp = dk_conv_stencil_op(sten_op_p ? sten_op_p : 0x1E00u);
-    ds->stencilBackCompareOp = ds->stencilFrontCompareOp;
-    ds->stencilBackFailOp = ds->stencilFrontFailOp;
-    ds->stencilBackDepthFailOp = ds->stencilFrontDepthFailOp;
-    ds->stencilBackPassOp = ds->stencilFrontPassOp;
+    {
+        DkCompareOp sfn = dk_conv_compare(sten_func ? sten_func : 0x207u);
+        DkStencilOp sf  = dk_conv_stencil_op(sten_op_f ? sten_op_f : 0x1E00u);
+        DkStencilOp sz  = dk_conv_stencil_op(sten_op_z ? sten_op_z : 0x1E00u);
+        DkStencilOp sp  = dk_conv_stencil_op(sten_op_p ? sten_op_p : 0x1E00u);
+        uint8_t swm = (uint8_t)(sten_wmask & 0xFFu);
+        /* Disable hardware stencil test when mathematically a no-op
+         * (Always + Keep/Keep/Keep or writeMask==0): unlocks pure Maxwell
+         * Zcull fast-Z across ~80-86% of MC3's draws with bit-identical output. */
+        int sten_noop = (sfn == DkCompareOp_Always) &&
+                        (swm == 0u ||
+                         (sf == DkStencilOp_Keep &&
+                          sz == DkStencilOp_Keep &&
+                          sp == DkStencilOp_Keep));
+        ds->stencilTestEnable = (has_depth && sten_en && !sten_noop) ? 1 : 0;
+        ds->stencilFrontCompareOp = sfn;
+        ds->stencilFrontFailOp = sf;
+        ds->stencilFrontDepthFailOp = sz;
+        ds->stencilFrontPassOp = sp;
+        ds->stencilBackCompareOp = sfn;
+        ds->stencilBackFailOp = sf;
+        ds->stencilBackDepthFailOp = sz;
+        ds->stencilBackPassOp = sp;
+    }
 
     dkColorStateDefaults(col);
     dkColorStateSetBlendEnable(col, 0, blend_en != 0);

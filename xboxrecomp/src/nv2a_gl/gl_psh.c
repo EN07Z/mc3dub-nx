@@ -80,27 +80,35 @@ static const char *reg_name(uint32_t reg, int stage, const Nv2aPshKey *k,
 }
 
 /* One general-combiner input, mapped. `alpha_portion` selects the
- * float-valued (alpha) path, where the RGB channel bit means blue. */
+ * float-valued (alpha) path, where the RGB channel bit means blue.
+ * Tracks guaranteed [0,1] UNORM range (`rgb_unorm`/`a_unorm` bitmasks) so
+ * redundant max(x,0) / clamp(x,0,1) ops are omitted with bit-identical math. */
 static void input(Out *o, uint32_t b, int stage, int alpha_portion,
-                  const Nv2aPshKey *k)
+                  const Nv2aPshKey *k, uint16_t rgb_unorm, uint16_t a_unorm,
+                  int *out_zero, int *out_unorm)
 {
     char nb[16];
+    uint32_t reg = b & 0xFu;
     /* V1R0_SUM and EF_PROD exist only in the final combiner. */
-    const char *r = (b & 0xF) >= 14 ? "ZERO"
-                                    : reg_name(b & 0xF, stage, k, nb, sizeof nb);
+    const char *r = reg >= 14u ? "ZERO"
+                               : reg_name(reg, stage, k, nb, sizeof nb);
     const char *x;
     char val[40];
     int use_alpha = (b >> 4) & 1;
     uint32_t map = (b >> 5) & 7;
+    int src_u;
 
     if (!strcmp(r, "ZERO")) {
         /* The zero register through each mapping, as a literal: the same
          * values, without max(ZERO.rgb, 0.0) and friends for the compiler. */
         static const char *const v[8] = { "0.0", "1.0", "-1.0", "1.0", "-0.5", "0.5", "0.0", "0.0" };
+        if (out_zero)  *out_zero  = (map == 0u || map == 6u || map == 7u);
+        if (out_unorm) *out_unorm = (map != 2u && map != 4u);
         if (alpha_portion) emit(o, "%s", v[map]);
         else               emit(o, "vec3(%s)", v[map]);
         return;
     }
+    if (out_zero) *out_zero = 0;
     if (alpha_portion)
         snprintf(val, sizeof val, "%s.%s", r, use_alpha ? "a" : "b");
     else if (use_alpha)
@@ -108,16 +116,47 @@ static void input(Out *o, uint32_t b, int stage, int alpha_portion,
     else
         snprintf(val, sizeof val, "%s.rgb", r);
     x = val;
+    src_u = use_alpha ? (int)((a_unorm >> reg) & 1u) : (int)((rgb_unorm >> reg) & 1u);
 
     switch (map) {
-    case 0: emit(o, "max(%s, 0.0)", x); break;                       /* unsigned */
-    case 1: emit(o, "(1.0 - clamp(%s, 0.0, 1.0))", x); break;        /* unsigned invert */
-    case 2: emit(o, "(2.0 * max(%s, 0.0) - 1.0)", x); break;         /* expand normal */
-    case 3: emit(o, "(1.0 - 2.0 * max(%s, 0.0))", x); break;         /* expand negate */
-    case 4: emit(o, "(max(%s, 0.0) - 0.5)", x); break;               /* half-bias normal */
-    case 5: emit(o, "(0.5 - max(%s, 0.0))", x); break;               /* half-bias negate */
-    case 6: emit(o, "(%s)", x); break;                               /* signed identity */
-    default: emit(o, "(-(%s))", x); break;                           /* signed negate */
+    case 0: /* unsigned: registers are always in [-1,1], so max(x,0) is in [0,1] */
+        if (src_u) emit(o, "%s", x);
+        else       emit(o, "max(%s, 0.0)", x);
+        if (out_unorm) *out_unorm = 1;
+        break;
+    case 1: /* unsigned invert */
+        if (src_u) emit(o, "(1.0 - %s)", x);
+        else       emit(o, "(1.0 - clamp(%s, 0.0, 1.0))", x);
+        if (out_unorm) *out_unorm = 1;
+        break;
+    case 2: /* expand normal */
+        if (src_u) emit(o, "(2.0 * %s - 1.0)", x);
+        else       emit(o, "(2.0 * max(%s, 0.0) - 1.0)", x);
+        if (out_unorm) *out_unorm = 0;
+        break;
+    case 3: /* expand negate */
+        if (src_u) emit(o, "(1.0 - 2.0 * %s)", x);
+        else       emit(o, "(1.0 - 2.0 * max(%s, 0.0))", x);
+        if (out_unorm) *out_unorm = 0;
+        break;
+    case 4: /* half-bias normal */
+        if (src_u) emit(o, "(%s - 0.5)", x);
+        else       emit(o, "(max(%s, 0.0) - 0.5)", x);
+        if (out_unorm) *out_unorm = 0;
+        break;
+    case 5: /* half-bias negate */
+        if (src_u) emit(o, "(0.5 - %s)", x);
+        else       emit(o, "(0.5 - max(%s, 0.0))", x);
+        if (out_unorm) *out_unorm = 0;
+        break;
+    case 6: /* signed identity */
+        emit(o, "(%s)", x);
+        if (out_unorm) *out_unorm = src_u;
+        break;
+    default: /* signed negate */
+        emit(o, "(-(%s))", x);
+        if (out_unorm) *out_unorm = 0;
+        break;
     }
 }
 
@@ -148,119 +187,207 @@ static const char *scale_bias(uint32_t op)
     }
 }
 
-static void stage(Out *o, int i, const Nv2aPshKey *k)
+/* Emit scale/bias + minimal exact clamp for a combiner output; returns 1 if
+ * the resulting value is guaranteed to be in [0.0, 1.0]. */
+static int emit_scale_clamp(Out *o, const char *var, uint32_t op,
+                            int in_unorm, int in_nonneg)
+{
+    char e[64];
+    if (op == 1u || op == 3u) {
+        snprintf(e, sizeof e, scale_bias(op), var);
+        emit(o, "        %s = clamp(%s, -1.0, 1.0);\n", var, e);
+        return 0;
+    }
+    if (op == 2u || op == 4u) {
+        snprintf(e, sizeof e, scale_bias(op), var);
+        if (in_nonneg) {
+            emit(o, "        %s = clamp(%s, 0.0, 1.0);\n", var, e);
+            return 1;
+        }
+        emit(o, "        %s = clamp(%s, -1.0, 1.0);\n", var, e);
+        return 0;
+    }
+    if (op == 6u) {
+        if (in_unorm) {
+            emit(o, "        %s = %s * 0.5;\n", var, var);
+            return 1;
+        }
+        if (in_nonneg) {
+            emit(o, "        %s = clamp(%s * 0.5, 0.0, 1.0);\n", var, var);
+            return 1;
+        }
+        emit(o, "        %s = clamp(%s * 0.5, -1.0, 1.0);\n", var, var);
+        return 0;
+    }
+    /* Identity scale/bias (op == 0, 5, 7) */
+    if (in_unorm)
+        return 1;
+    if (in_nonneg) {
+        emit(o, "        %s = clamp(%s, 0.0, 1.0);\n", var, var);
+        return 1;
+    }
+    emit(o, "        %s = clamp(%s, -1.0, 1.0);\n", var, var);
+    return 0;
+}
+
+static void stage(Out *o, int i, const Nv2aPshKey *k,
+                  uint16_t *rgb_unorm, uint16_t *a_unorm)
 {
     uint32_t cicw = k->color_icw[i], cocw = k->color_ocw[i];
     uint32_t aicw = k->alpha_icw[i], aocw = k->alpha_ocw[i];
-    char e[64];
+    uint16_t ru_in = *rgb_unorm, au_in = *a_unorm;
+    uint16_t ru_out = ru_in, au_out = au_in;
 
     /* Only what this stage's outputs use (2026-10-20: the Switch's Mesa
      * spent ~70 ms a program, most of it on code computed and dropped). The
      * sum/mux needs both products; blue-to-alpha reads AB or CD. Same order
      * as before: products, sum, then scale/bias and clamp, then writes. */
     {
-        const char *dAB = dst_name((cocw >> 4) & 0xF), *dCD = dst_name(cocw & 0xF);
-        const char *dS = dst_name((cocw >> 8) & 0xF);
-        const char *daAB = dst_name((aocw >> 4) & 0xF), *daCD = dst_name(aocw & 0xF);
-        const char *daS = dst_name((aocw >> 8) & 0xF);
+        uint32_t rAB = (cocw >> 4) & 0xFu, rCD = cocw & 0xFu, rS = (cocw >> 8) & 0xFu;
+        uint32_t raAB = (aocw >> 4) & 0xFu, raCD = aocw & 0xFu, raS = (aocw >> 8) & 0xFu;
+        const char *dAB = dst_name(rAB), *dCD = dst_name(rCD), *dS = dst_name(rS);
+        const char *daAB = dst_name(raAB), *daCD = dst_name(raCD), *daS = dst_name(raS);
         int b2a_ab = (cocw & (1u << 19)) && dAB, b2a_cd = (cocw & (1u << 18)) && dCD;
         int nAB = dAB || dS || b2a_ab, nCD = dCD || dS || b2a_cd;
         int naAB = daAB || daS, naCD = daCD || daS;
         const char *mux = (k->control & (1u << 8)) ? "(R0.a >= 0.5)"
                                                    : "((int(R0.a * 255.0 + 0.5) & 1) != 0)";
+        int cAB_z = 0, cAB_u = 0, cAB_nn = 0, cCD_z = 0, cCD_u = 0, cCD_nn = 0;
+        int cS_u = 0, cS_nn = 0;
+        int aAB_z = 0, aAB_u = 0, aAB_nn = 0, aCD_z = 0, aCD_u = 0, aCD_nn = 0;
+        int aS_u = 0, aS_nn = 0;
+        int out_cAB_u = 0, out_cCD_u = 0, out_cS_u = 0;
+        int out_aAB_u = 0, out_aCD_u = 0, out_aS_u = 0;
+
         emit(o, "    { /* stage %d */\n", i);
         if (nAB) {
-            emit(o, "        vec3 cA = "); input(o, cicw >> 24, i, 0, k); emit(o, ";\n");
-            emit(o, "        vec3 cB = "); input(o, cicw >> 16, i, 0, k); emit(o, ";\n");
+            int zA = 0, uA = 0, zB = 0, uB = 0;
+            emit(o, "        vec3 cA = "); input(o, cicw >> 24, i, 0, k, ru_in, au_in, &zA, &uA); emit(o, ";\n");
+            emit(o, "        vec3 cB = "); input(o, cicw >> 16, i, 0, k, ru_in, au_in, &zB, &uB); emit(o, ";\n");
             emit(o, "        vec3 cAB = %s;\n", (cocw & (1u << 13)) ? "vec3(dot(cA, cB))" : "cA * cB");
+            cAB_z = zA || zB;
+            if (cAB_z) { cAB_u = 1; cAB_nn = 1; }
+            else if (cocw & (1u << 13)) { cAB_u = 0; cAB_nn = (uA && uB); }
+            else { cAB_u = (uA && uB); cAB_nn = cAB_u; }
         }
         if (nCD) {
-            emit(o, "        vec3 cC = "); input(o, cicw >> 8, i, 0, k); emit(o, ";\n");
-            emit(o, "        vec3 cD = "); input(o, cicw, i, 0, k);      emit(o, ";\n");
+            int zC = 0, uC = 0, zD = 0, uD = 0;
+            emit(o, "        vec3 cC = "); input(o, cicw >> 8, i, 0, k, ru_in, au_in, &zC, &uC); emit(o, ";\n");
+            emit(o, "        vec3 cD = "); input(o, cicw, i, 0, k, ru_in, au_in, &zD, &uD);      emit(o, ";\n");
             emit(o, "        vec3 cCD = %s;\n", (cocw & (1u << 12)) ? "vec3(dot(cC, cD))" : "cC * cD");
+            cCD_z = zC || zD;
+            if (cCD_z) { cCD_u = 1; cCD_nn = 1; }
+            else if (cocw & (1u << 12)) { cCD_u = 0; cCD_nn = (uC && uD); }
+            else { cCD_u = (uC && uD); cCD_nn = cCD_u; }
         }
         if (dS) {
-            if (cocw & (1u << 14)) emit(o, "        vec3 cS = %s ? cCD : cAB;\n", mux);
-            else                   emit(o, "        vec3 cS = cAB + cCD;\n");
+            if (cocw & (1u << 14)) {
+                emit(o, "        vec3 cS = %s ? cCD : cAB;\n", mux);
+                cS_u = cAB_u && cCD_u;
+                cS_nn = cAB_nn && cCD_nn;
+            } else {
+                emit(o, "        vec3 cS = cAB + cCD;\n");
+                cS_u = (cAB_z && cCD_u) || (cCD_z && cAB_u);
+                cS_nn = cAB_nn && cCD_nn;
+            }
         }
         if (naAB) {
-            emit(o, "        float aA = "); input(o, aicw >> 24, i, 1, k); emit(o, ";\n");
-            emit(o, "        float aB = "); input(o, aicw >> 16, i, 1, k); emit(o, ";\n");
+            int zA = 0, uA = 0, zB = 0, uB = 0;
+            emit(o, "        float aA = "); input(o, aicw >> 24, i, 1, k, ru_in, au_in, &zA, &uA); emit(o, ";\n");
+            emit(o, "        float aB = "); input(o, aicw >> 16, i, 1, k, ru_in, au_in, &zB, &uB); emit(o, ";\n");
             emit(o, "        float aAB = aA * aB;\n");
+            aAB_z = zA || zB;
+            aAB_u = aAB_z || (uA && uB);
+            aAB_nn = aAB_u;
         }
         if (naCD) {
-            emit(o, "        float aC = "); input(o, aicw >> 8, i, 1, k); emit(o, ";\n");
-            emit(o, "        float aD = "); input(o, aicw, i, 1, k);      emit(o, ";\n");
+            int zC = 0, uC = 0, zD = 0, uD = 0;
+            emit(o, "        float aC = "); input(o, aicw >> 8, i, 1, k, ru_in, au_in, &zC, &uC); emit(o, ";\n");
+            emit(o, "        float aD = "); input(o, aicw, i, 1, k, ru_in, au_in, &zD, &uD);      emit(o, ";\n");
             emit(o, "        float aCD = aC * aD;\n");
+            aCD_z = zC || zD;
+            aCD_u = aCD_z || (uC && uD);
+            aCD_nn = aCD_u;
         }
         if (daS) {
-            if (aocw & (1u << 14)) emit(o, "        float aS = %s ? aCD : aAB;\n", mux);
-            else                   emit(o, "        float aS = aAB + aCD;\n");
+            if (aocw & (1u << 14)) {
+                emit(o, "        float aS = %s ? aCD : aAB;\n", mux);
+                aS_u = aAB_u && aCD_u;
+                aS_nn = aAB_nn && aCD_nn;
+            } else {
+                emit(o, "        float aS = aAB + aCD;\n");
+                aS_u = (aAB_z && aCD_u) || (aCD_z && aAB_u);
+                aS_nn = aAB_nn && aCD_nn;
+            }
         }
 
-        /* Scale/bias, clamp to the signed range: what is written. */
-        if (dAB || b2a_ab) {
-            snprintf(e, sizeof e, scale_bias((cocw >> 15) & 7), "cAB");
-            emit(o, "        cAB = clamp(%s, -1.0, 1.0);\n", e);
-        }
-        if (dCD || b2a_cd) {
-            snprintf(e, sizeof e, scale_bias((cocw >> 15) & 7), "cCD");
-            emit(o, "        cCD = clamp(%s, -1.0, 1.0);\n", e);
-        }
-        if (dS) {
-            snprintf(e, sizeof e, scale_bias((cocw >> 15) & 7), "cS");
-            emit(o, "        cS = clamp(%s, -1.0, 1.0);\n", e);
-        }
-        if (daAB) {
-            snprintf(e, sizeof e, scale_bias((aocw >> 15) & 7), "aAB");
-            emit(o, "        aAB = clamp(%s, -1.0, 1.0);\n", e);
-        }
-        if (daCD) {
-            snprintf(e, sizeof e, scale_bias((aocw >> 15) & 7), "aCD");
-            emit(o, "        aCD = clamp(%s, -1.0, 1.0);\n", e);
-        }
-        if (daS) {
-            snprintf(e, sizeof e, scale_bias((aocw >> 15) & 7), "aS");
-            emit(o, "        aS = clamp(%s, -1.0, 1.0);\n", e);
-        }
+        /* Scale/bias, minimal exact clamp to the signed/unorm range. */
+        if (dAB || b2a_ab)
+            out_cAB_u = emit_scale_clamp(o, "cAB", (cocw >> 15) & 7u, cAB_u, cAB_nn);
+        if (dCD || b2a_cd)
+            out_cCD_u = emit_scale_clamp(o, "cCD", (cocw >> 15) & 7u, cCD_u, cCD_nn);
+        if (dS)
+            out_cS_u = emit_scale_clamp(o, "cS", (cocw >> 15) & 7u, cS_u, cS_nn);
+        if (daAB)
+            out_aAB_u = emit_scale_clamp(o, "aAB", (aocw >> 15) & 7u, aAB_u, aAB_nn);
+        if (daCD)
+            out_aCD_u = emit_scale_clamp(o, "aCD", (aocw >> 15) & 7u, aCD_u, aCD_nn);
+        if (daS)
+            out_aS_u = emit_scale_clamp(o, "aS", (aocw >> 15) & 7u, aS_u, aS_nn);
 
-        if (dAB)  emit(o, "        %s.rgb = cAB;\n", dAB);
-        if (dCD)  emit(o, "        %s.rgb = cCD;\n", dCD);
-        if (dS)   emit(o, "        %s.rgb = cS;\n", dS);
-        if (daAB) emit(o, "        %s.a = aAB;\n", daAB);
-        if (daCD) emit(o, "        %s.a = aCD;\n", daCD);
-        if (daS)  emit(o, "        %s.a = aS;\n", daS);
+        if (dAB)  { emit(o, "        %s.rgb = cAB;\n", dAB);  if (out_cAB_u) ru_out |= (uint16_t)(1u << rAB);  else ru_out &= (uint16_t)~(1u << rAB); }
+        if (dCD)  { emit(o, "        %s.rgb = cCD;\n", dCD);  if (out_cCD_u) ru_out |= (uint16_t)(1u << rCD);  else ru_out &= (uint16_t)~(1u << rCD); }
+        if (dS)   { emit(o, "        %s.rgb = cS;\n",  dS);   if (out_cS_u)  ru_out |= (uint16_t)(1u << rS);   else ru_out &= (uint16_t)~(1u << rS);  }
+        if (daAB) { emit(o, "        %s.a = aAB;\n",   daAB); if (out_aAB_u) au_out |= (uint16_t)(1u << raAB); else au_out &= (uint16_t)~(1u << raAB); }
+        if (daCD) { emit(o, "        %s.a = aCD;\n",   daCD); if (out_aCD_u) au_out |= (uint16_t)(1u << raCD); else au_out &= (uint16_t)~(1u << raCD); }
+        if (daS)  { emit(o, "        %s.a = aS;\n",    daS);  if (out_aS_u)  au_out |= (uint16_t)(1u << raS);  else au_out &= (uint16_t)~(1u << raS);  }
         /* Blue-to-alpha replaces the alpha written to the AB / CD destination. */
-        if (b2a_ab) emit(o, "        %s.a = cAB.b;\n", dAB);
-        if (b2a_cd) emit(o, "        %s.a = cCD.b;\n", dCD);
+        if (b2a_ab) { emit(o, "        %s.a = cAB.b;\n", dAB); if (out_cAB_u) au_out |= (uint16_t)(1u << rAB); else au_out &= (uint16_t)~(1u << rAB); }
+        if (b2a_cd) { emit(o, "        %s.a = cCD.b;\n", dCD); if (out_cCD_u) au_out |= (uint16_t)(1u << rCD); else au_out &= (uint16_t)~(1u << rCD); }
     }
     emit(o, "    }\n");
+    *rgb_unorm = ru_out;
+    *a_unorm = au_out;
 }
 
 /* A final-combiner input: clamped to [0,1], optionally inverted. Its C0 and
  * C1 are its own (SPECULAR_FOG_FACTOR0/1), not a general stage's: read as
  * stage 0's, NFSU2's colour grading added its red channel mask to the whole
  * picture. */
-static void final_input(Out *o, uint32_t b, int alpha_only, const Nv2aPshKey *k)
+static void final_input(Out *o, uint32_t b, int alpha_only, const Nv2aPshKey *k,
+                        uint16_t rgb_unorm, uint16_t a_unorm)
 {
     char nb[16];
-    const char *r = (b & 0xF) == 1 ? "u_fc0"
-                  : (b & 0xF) == 2 ? "u_fc1"
-                  : reg_name(b & 0xF, 0, k, nb, sizeof nb);
+    uint32_t reg = b & 0xFu;
+    const char *r = reg == 1u ? "u_fc0"
+                  : reg == 2u ? "u_fc1"
+                  : reg_name(reg, 0, k, nb, sizeof nb);
     int use_alpha = (b >> 4) & 1;
     int invert = (b >> 5) & 1;
+    int src_u;
     char val[40];
 
+    if (!strcmp(r, "ZERO")) {
+        if (alpha_only) emit(o, "%s", invert ? "1.0" : "0.0");
+        else            emit(o, "%s", invert ? "vec3(1.0)" : "vec3(0.0)");
+        return;
+    }
     if (alpha_only)
         snprintf(val, sizeof val, "%s.%s", r, use_alpha ? "a" : "b");
     else if (use_alpha)
         snprintf(val, sizeof val, "vec3(%s.a)", r);
     else
         snprintf(val, sizeof val, "%s.rgb", r);
-    if (invert)
-        emit(o, "(1.0 - clamp(%s, 0.0, 1.0))", val);
-    else
-        emit(o, "clamp(%s, 0.0, 1.0)", val);
+
+    src_u = (reg == 1u || reg == 2u) ? 1
+          : (use_alpha ? (int)((a_unorm >> reg) & 1u) : (int)((rgb_unorm >> reg) & 1u));
+    if (src_u) {
+        if (invert) emit(o, "(1.0 - %s)", val);
+        else        emit(o, "%s", val);
+    } else {
+        if (invert) emit(o, "(1.0 - clamp(%s, 0.0, 1.0))", val);
+        else        emit(o, "clamp(%s, 0.0, 1.0)", val);
+    }
 }
 
 /* The earlier stage a dependent mode reads (SHADER_OTHER_STAGE_INPUT):
@@ -308,9 +435,13 @@ static void tex_fetch(Out *o, int t, uint32_t mode, const Nv2aPshKey *k)
             emit(o, "    vec4 T%d = vec4(0.0);\n", t);
         break;
     default: {                                       /* 2D (+ the rest, for now) */
-        emit(o, "    vec2 tc%d = (abs(vT%d.w) > 1e-8 && %d == 1) ? vT%d.xy / vT%d.w : vT%d.xy;\n",
-             t, t, mode == 1 ? 1 : 0, t, t, t);
-        emit(o, "    vec4 T%d = texture(t%d, tc%d * u_tscale[%d]);\n", t, t, t, t);
+        if (mode == 1u) {
+            /* Branchless projective divide (zero UIF/ELSE/ENDIF divergence on Maxwell). */
+            emit(o, "    float w%d = mix(1.0, vT%d.w, step(1e-8, abs(vT%d.w)));\n", t, t, t);
+            emit(o, "    vec4 T%d = texture(t%d, vT%d.xy * (u_tscale[%d] / w%d));\n", t, t, t, t, t);
+        } else {
+            emit(o, "    vec4 T%d = texture(t%d, vT%d.xy * u_tscale[%d]);\n", t, t, t, t);
+        }
         break;
     }
     }
@@ -321,6 +452,10 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
     Out o = { buf, cap, 0 };
     uint32_t count = k->control & 0xFF;
     uint32_t i;
+    /* All inputs start guaranteed in [0,1] (UNORM textures, clamped vD0/vD1,
+     * 8-bit constants, clamped FOG, ZERO, R0.a=T0.a, R1=0). */
+    uint16_t rgb_unorm = 0x3F3Fu;
+    uint16_t a_unorm   = 0x3F3Fu;
 
     if (count > 8)
         count = 8;
@@ -375,26 +510,39 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         "    vec4 R0 = vec4(0.0, 0.0, 0.0, T0.a), R1 = vec4(0.0);\n"
         "    vec4 FOG = vec4(u_fogcolor.rgb, clamp(vFog, 0.0, 1.0));\n");
     for (i = 0; i < count; i++)
-        stage(&o, (int)i, k);
+        stage(&o, (int)i, k, &rgb_unorm, &a_unorm);
 
     /* Final combiner. */
     {
         uint32_t cw0 = k->final0, cw1 = k->final1;
-        emit(&o, "    vec4 V1R0 = vec4(%s + %s, 0.0);\n",
-             (cw1 & 0x40) ? "(1.0 - clamp(V1.rgb, 0.0, 1.0))" : "clamp(V1.rgb, 0.0, 1.0)",
-             (cw1 & 0x20) ? "(1.0 - clamp(R0.rgb, 0.0, 1.0))" : "clamp(R0.rgb, 0.0, 1.0)");
-        if (cw1 & 0x80)
+        int v1_u = (rgb_unorm >> 5) & 1u;
+        int r0_u = (rgb_unorm >> 12) & 1u;
+        const char *v1e = (cw1 & 0x40)
+            ? (v1_u ? "(1.0 - V1.rgb)" : "(1.0 - clamp(V1.rgb, 0.0, 1.0))")
+            : (v1_u ? "V1.rgb"         : "clamp(V1.rgb, 0.0, 1.0)");
+        const char *r0e = (cw1 & 0x20)
+            ? (r0_u ? "(1.0 - R0.rgb)" : "(1.0 - clamp(R0.rgb, 0.0, 1.0))")
+            : (r0_u ? "R0.rgb"         : "clamp(R0.rgb, 0.0, 1.0)");
+        emit(&o, "    vec4 V1R0 = vec4(%s + %s, 0.0);\n", v1e, r0e);
+        if (cw1 & 0x80) {
             emit(&o, "    V1R0 = clamp(V1R0, 0.0, 1.0);\n");
+            rgb_unorm |= (uint16_t)(1u << 14);
+        } else {
+            rgb_unorm &= (uint16_t)~(1u << 14);
+        }
+        a_unorm |= (uint16_t)(1u << 14);
         emit(&o, "    vec4 EF = vec4(");
-        final_input(&o, cw1 >> 24, 0, k);
+        final_input(&o, cw1 >> 24, 0, k, rgb_unorm, a_unorm);
         emit(&o, " * ");
-        final_input(&o, cw1 >> 16, 0, k);
+        final_input(&o, cw1 >> 16, 0, k, rgb_unorm, a_unorm);
         emit(&o, ", 0.0);\n");
-        emit(&o, "    vec3 fA = "); final_input(&o, cw0 >> 24, 0, k); emit(&o, ";\n");
-        emit(&o, "    vec3 fB = "); final_input(&o, cw0 >> 16, 0, k); emit(&o, ";\n");
-        emit(&o, "    vec3 fC = "); final_input(&o, cw0 >> 8, 0, k);  emit(&o, ";\n");
-        emit(&o, "    vec3 fD = "); final_input(&o, cw0, 0, k);       emit(&o, ";\n");
-        emit(&o, "    float fG = "); final_input(&o, cw1 >> 8, 1, k); emit(&o, ";\n");
+        rgb_unorm |= (uint16_t)(1u << 15);
+        a_unorm   |= (uint16_t)(1u << 15);
+        emit(&o, "    vec3 fA = "); final_input(&o, cw0 >> 24, 0, k, rgb_unorm, a_unorm); emit(&o, ";\n");
+        emit(&o, "    vec3 fB = "); final_input(&o, cw0 >> 16, 0, k, rgb_unorm, a_unorm); emit(&o, ";\n");
+        emit(&o, "    vec3 fC = "); final_input(&o, cw0 >> 8, 0, k, rgb_unorm, a_unorm);  emit(&o, ";\n");
+        emit(&o, "    vec3 fD = "); final_input(&o, cw0, 0, k, rgb_unorm, a_unorm);       emit(&o, ";\n");
+        emit(&o, "    float fG = "); final_input(&o, cw1 >> 8, 1, k, rgb_unorm, a_unorm); emit(&o, ";\n");
         emit(&o, "    fragColor = vec4(fA * fB + (1.0 - fA) * fC + fD, fG);\n");
     }
     {
@@ -408,18 +556,13 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         if (probe)
             emit(&o, "    fragColor = vec4(0.0, 1.0, 0.0, 1.0);\n");
     }
+    /* Branchless 3-bit alpha-test mask: NV2A/GL 0x200..0x207 low 3 bits are
+     * directly (gt << 2) | (eq << 1) | lt (exact for all 8 compare funcs). */
     emit(&o,
         "    fragColor = clamp(fragColor, 0.0, 1.0);\n"
         "    float ar = fragColor.a * 255.0;\n"
-        "    bool pass = true;\n"
-        "    if (u_alpha_func == 0x200) pass = false;\n"
-        "    else if (u_alpha_func == 0x201) pass = ar <  u_alpha_ref;\n"
-        "    else if (u_alpha_func == 0x202) pass = ar == u_alpha_ref;\n"
-        "    else if (u_alpha_func == 0x203) pass = ar <= u_alpha_ref;\n"
-        "    else if (u_alpha_func == 0x204) pass = ar >  u_alpha_ref;\n"
-        "    else if (u_alpha_func == 0x205) pass = ar != u_alpha_ref;\n"
-        "    else if (u_alpha_func == 0x206) pass = ar >= u_alpha_ref;\n"
-        "    if (!pass) discard;\n"
+        "    int cmp = int(ar < u_alpha_ref) | (int(ar == u_alpha_ref) << 1) | (int(ar > u_alpha_ref) << 2);\n"
+        "    if ((u_alpha_func & cmp) == 0) discard;\n"
         "#ifdef NV2A_SGN\n"
         "    if (u_sgn != 0) {\n"
         "        vec4 b = floor(fragColor * 255.0 + 0.5);\n"

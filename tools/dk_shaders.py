@@ -63,6 +63,32 @@ void main() {
 }
 """,
     ),
+    "fixed:vs_present": (
+        "vert",
+        """#version 460
+layout(binding = 0) uniform sampler2D u_state;
+layout(std140, binding = 0) uniform FixedU {
+    vec4 u_rcp_max;  /* xy = rcp, zw = max */
+    vec4 u_full;     /* u0 u1 v0 v1 */
+    vec4 u_crop;     /* u0 u1 v0 v1 */
+    vec4 u_band_opt; /* xy = band, z = sharp, w = flags (bit0=fill, bit1=steady, bit2=fxaa, bit3=flipy) */
+    vec4 p4; vec4 p5; vec4 p6; vec4 p7;
+    vec4 pad[8];
+};
+layout(location = 0) out vec2 vUV;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    int flags = int(u_band_opt.w + 0.5);
+    bool do_fill = (flags & 1) != 0;
+    bool do_flipy = (flags & 8) != 0;
+    vec2 t = vec2(p.x, do_flipy ? (1.0 - p.y) : p.y);
+    bool filled = do_fill && (textureLod(u_state, vec2(0.5), 0.0).r >= 0.5);
+    vec4 R = filled ? u_crop : u_full;
+    vUV = vec2(mix(R.x, R.y, t.x), mix(R.z, R.w, t.y));
+}
+""",
+    ),
     "fixed:fs_color_to_depth": (
         "frag",
         """#version 460
@@ -81,10 +107,11 @@ void main() {
     "fixed:fs_zconv": (
         "frag",
         """#version 460
+layout(early_fragment_tests) in;
 layout(location = 0) in vec2 vUV;
 layout(binding = 0) uniform sampler2D u_depth;
 layout(std140, binding = 0) uniform FixedU {
-    vec4 p0; /* p0.x != 0 => ABGR */
+    vec4 p0; /* unused: canonical ARGB (mid, lo, 0, hi); ABGR uses hardware view swizzle */
     vec4 p1; vec4 p2; vec4 p3; vec4 p4; vec4 p5; vec4 p6; vec4 p7;
     vec4 pad[8];
 };
@@ -93,10 +120,10 @@ void main() {
     ivec2 sz = textureSize(u_depth, 0);
     float z = texelFetch(u_depth, clamp(ivec2(vUV * vec2(sz)), ivec2(0), sz - 1), 0).r;
     uint v = uint(clamp(z, 0.0, 1.0) * 16777215.0 + 0.5);
-    float hi = float(v >> 16u) / 255.0;
-    float mid = float((v >> 8u) & 255u) / 255.0;
-    float lo = float(v & 255u) / 255.0;
-    oColor = (p0.x != 0.0) ? vec4(0.0, lo, mid, hi) : vec4(mid, lo, 0.0, hi);
+    float hi = float(v >> 16u) * (1.0 / 255.0);
+    float mid = float((v >> 8u) & 255u) * (1.0 / 255.0);
+    float lo = float(v & 255u) * (1.0 / 255.0);
+    oColor = vec4(mid, lo, 0.0, hi);
 }
 """,
     ),
@@ -175,27 +202,21 @@ void main() {
 layout(early_fragment_tests) in;
 layout(location = 0) in vec2 vUV;
 layout(binding = 0) uniform sampler2D u_tex;
-layout(binding = 1) uniform sampler2D u_state;
 layout(std140, binding = 0) uniform FixedU {
     vec4 u_rcp_max;  /* xy = rcp, zw = max */
     vec4 u_full;     /* u0 u1 v0 v1 */
     vec4 u_crop;     /* u0 u1 v0 v1 */
-    vec4 u_band_opt; /* xy = band, z = sharp, w = flags (bit0=fill, bit1=steady, bit2=fxaa, bit3=flipy) */
+    vec4 u_band_opt; /* xy = band, z = sharp, w = flags */
     vec4 p4; vec4 p5; vec4 p6; vec4 p7;
     vec4 pad[8];
 };
 layout(location = 0) out vec4 oColor;
-vec3 S(vec2 p) { return texture(u_tex, clamp(p, 0.5 * u_rcp_max.xy, u_rcp_max.zw)).rgb; }
+/* ClampToEdge sampler clamps lower bound in HW; only clamp upper crop edge. */
+vec3 S(vec2 p) { return texture(u_tex, min(p, u_rcp_max.zw)).rgb; }
 float L(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 float LA(vec2 p) { return L(S(p)); }
 void main() {
-    int flags = int(u_band_opt.w + 0.5);
-    bool do_fill = (flags & 1) != 0;
-    bool do_flipy = (flags & 8) != 0;
-    vec2 t = vec2(vUV.x, do_flipy ? (1.0 - vUV.y) : vUV.y);
-    bool filled = do_fill && (texture(u_state, vec2(0.5)).r >= 0.5);
-    vec4 R = filled ? u_crop : u_full;
-    vec2 uv = vec2(mix(R.x, R.y, t.x), mix(R.z, R.w, t.y));
+    vec2 uv = vUV;
     vec2 r = u_rcp_max.xy;
     vec3 cM = S(uv);
     vec3 cn = S(uv + vec2(0.0, -r.y)), cs = S(uv + vec2(0.0, r.y));
@@ -245,7 +266,7 @@ void main() {
         float dist = min(distN, distP), span = distN + distP;
         bool good = ((nearN ? en : ep) < 0.0) != (m - mid < 0.0);
         float off = (good && span > 1e-6) ? (0.5 - dist / span) : 0.0;
-        float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) / 12.0;
+        float avg = (2.0 * (n + s + e + w) + nw + ne + sw + se) * (1.0 / 12.0);
         float sp = clamp(abs(avg - m) / range, 0.0, 1.0);
         sp = (-2.0 * sp + 3.0) * sp * sp;
         off = max(off, sp * sp * 0.75);
@@ -262,7 +283,6 @@ void main() {
 layout(early_fragment_tests) in;
 layout(location = 0) in vec2 vUV;
 layout(binding = 0) uniform sampler2D u_tex;
-layout(binding = 1) uniform sampler2D u_state;
 layout(std140, binding = 0) uniform FixedU {
     vec4 u_rcp_max;
     vec4 u_full;
@@ -272,15 +292,9 @@ layout(std140, binding = 0) uniform FixedU {
     vec4 pad[8];
 };
 layout(location = 0) out vec4 oColor;
-vec3 S(vec2 p) { return texture(u_tex, clamp(p, 0.5 * u_rcp_max.xy, u_rcp_max.zw)).rgb; }
+vec3 S(vec2 p) { return texture(u_tex, min(p, u_rcp_max.zw)).rgb; }
 void main() {
-    int flags = int(u_band_opt.w + 0.5);
-    bool do_fill = (flags & 1) != 0;
-    bool do_flipy = (flags & 8) != 0;
-    vec2 t = vec2(vUV.x, do_flipy ? (1.0 - vUV.y) : vUV.y);
-    bool filled = do_fill && (texture(u_state, vec2(0.5)).r >= 0.5);
-    vec4 R = filled ? u_crop : u_full;
-    vec2 uv = vec2(mix(R.x, R.y, t.x), mix(R.z, R.w, t.y));
+    vec2 uv = vUV;
     vec3 cM = S(uv);
     float sharp = u_band_opt.z;
     if (sharp > 0.0) {

@@ -1283,8 +1283,8 @@ DkResHandle dk_tex_bind_stage(DkTexCache *tc, DkCmdBuf cb, DkUploadRing *up,
             slot->alloc_bytes = need_sz;
             slot->img_off = off;
             slot->has_img = 1;
-        } else {
-            /* Overwriting an image that an earlier draw in the same frame may sample. */
+        } else if (frame_id - slot->last_used < 4u) {
+            /* Overwriting an image that an in-flight draw may still sample. */
             dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
         }
 
