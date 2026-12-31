@@ -81,6 +81,31 @@ static inline uint64_t dk_game_vs_vp_key(const uint32_t (*prog)[4],
     return h;
 }
 
+/* Canonicalize Nv2aPshKey (37 uint32_t words: 8x4 stage ICW/OCW + control +
+ * final0 + final1 + shader_program + other_input) by zeroing inactive combiner
+ * stages and unused texture-stage/other-input bits so stale registers left
+ * behind by prior multi-stage draws never create spurious cache misses. */
+static inline void dk_canonicalize_psh_words(uint32_t w[37])
+{
+    uint32_t nst = w[32] & 0xFFu;
+    uint32_t i, sh, omask = 0u;
+    if (nst > 8u)
+        nst = 8u;
+    for (i = nst; i < 8u; i++) {
+        w[0u  + i] = 0u;
+        w[8u  + i] = 0u;
+        w[16u + i] = 0u;
+        w[24u + i] = 0u;
+    }
+    sh = w[35] & 0xFFFFFu;
+    w[35] = sh;
+    if (((sh >> 10) & 0x1Fu) == 15u || ((sh >> 10) & 0x1Fu) == 16u)
+        omask |= 0x000F0000u;
+    if (((sh >> 15) & 0x1Fu) == 15u || ((sh >> 15) & 0x1Fu) == 16u)
+        omask |= 0x00F00000u;
+    w[36] &= omask;
+}
+
 /* Game fragment shader keys:
  *   dk_game_fs_key:       fast Early-Z variant (no alpha-test discard, no signed-blend)
  *   dk_game_fs_atez_key:  Early-Z + branchless alpha-test (dw==0 && st==0, no signed-blend)

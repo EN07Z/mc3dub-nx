@@ -64,6 +64,7 @@ extern int  nv2a_exec_busy_percent(void);
 #define DK_SVBO_BANK_SZ     (16u << 20)   /* 16 MiB per ping-pong static VBO bank */
 #define DK_SVBO_MEM_SZ      (DK_SVBO_BANKS * DK_SVBO_BANK_SZ) /* 32 MiB zero-stall dual-bank SVBO */
 #define DK_SVBO_SLOTS       4096u
+#define DK_SVBO_DYN_SLOTS   2048u         /* persistent dynamic-VB memory across bank flips */
 #define DK_IMG_POOL_SZ      (192u << 20)  /* 192 MiB GPU image pool */
 #define DK_FB_HANDHELD_W    1280u
 #define DK_FB_HANDHELD_H    720u
@@ -297,17 +298,29 @@ static struct {
     uint32_t       svbo_bank_retire_slot[DK_SVBO_BANKS];
     int            svbo_dirty;
     int            svbo_need_reset;
+    int            svbo_audit;
     uint32_t       stat_svbo_flips;
+    uint32_t       stat_svbo_stale;
+    uint32_t       stat_vcache_stale;
     struct {
         const uint8_t *ptr;
         uint32_t       bytes;
+        uint32_t       stride;
         uint32_t       last_frame;
+        uint32_t       last_epoch;
         uint8_t        is_dynamic;
         uint8_t        stable_frames;
         uint8_t        _pad[2];
-        uint64_t       hash;
+        uint64_t       full_hash;
+        uint64_t       samp_hash;
         DkGpuAddr      gpu;
     } svbo[DK_SVBO_SLOTS];
+    struct {
+        const uint8_t *ptr;
+        uint32_t       bytes;
+        uint32_t       stride;
+        uint32_t       last_frame;
+    } svbo_dyn[DK_SVBO_DYN_SLOTS];
 
     /* Per-frame presentation interval pacing stats (active under MC3_PERF). */
     uint64_t       pace_prev_tick;
@@ -446,12 +459,47 @@ static void emit_barrier(DkBarrier mode, uint32_t inv)
     }
 }
 
-static inline uint64_t svbo_hash8(const uint8_t *ptr, uint32_t bytes)
+/* Fast 4-way unrolled 64-bit full-buffer hash (~8 GB/s in cached guest RAM).
+ * Used for all buffers <= 4 KiB and for all 4 probation frames of larger VBs
+ * so no dynamic buffer can ever slip into SVBO via a sparse-sample collision. */
+static inline uint64_t svbo_hash_full(const uint8_t *ptr, uint32_t bytes)
 {
-    uint64_t h = 1469598103934665603ull ^ bytes;
-    uint32_t step = (bytes / 8u) & ~7u;
+    uint64_t h0 = 14695981039346656037ull ^ bytes;
+    uint64_t h1 = 0x9E3779B97F4A7C15ull ^ ((uint64_t)bytes << 32);
+    uint64_t h2 = 0xBF58476D1CE4E5B9ull;
+    uint64_t h3 = 0x94D049BB133111EBull;
+    uint32_t i = 0;
+
+    for (; i + 32u <= bytes; i += 32u) {
+        uint64_t a, b, c, d;
+        memcpy(&a, ptr + i,      8);
+        memcpy(&b, ptr + i + 8,  8);
+        memcpy(&c, ptr + i + 16, 8);
+        memcpy(&d, ptr + i + 24, 8);
+        h0 = (h0 ^ a) * 1099511628211ull;
+        h1 = (h1 ^ b) * 1099511628211ull;
+        h2 = (h2 ^ c) * 1099511628211ull;
+        h3 = (h3 ^ d) * 1099511628211ull;
+    }
+    for (; i + 8u <= bytes; i += 8u) {
+        uint64_t w;
+        memcpy(&w, ptr + i, 8);
+        h0 = (h0 ^ w) * 1099511628211ull;
+    }
+    for (; i < bytes; i++)
+        h0 = (h0 ^ ptr[i]) * 1099511628211ull;
+
+    h0 ^= (h1 * 0x9E3779B97F4A7C15ull) ^ (h2 * 0xBF58476D1CE4E5B9ull) ^ (h3 * 0x94D049BB133111EBull);
+    h0 ^= h0 >> 33;
+    return h0;
+}
+
+/* 64-point odd-stride 64-bit hash for proven-static large VBs (> 4 KiB). */
+static inline uint64_t svbo_hash_samp(const uint8_t *ptr, uint32_t bytes)
+{
+    uint64_t h = 14695981039346656037ull ^ bytes;
+    uint32_t step = ((bytes / 64u) & ~7u) | 8u;
     uint32_t i;
-    if (step < 8u) step = 8u;
     for (i = 0; i + 8u <= bytes; i += step) {
         uint64_t w;
         memcpy(&w, ptr + i, 8);
@@ -465,66 +513,159 @@ static inline uint64_t svbo_hash8(const uint8_t *ptr, uint32_t bytes)
     return h;
 }
 
-static int svbo_lookup_or_upload(const uint8_t *ptr, uint32_t bytes, DkGpuAddr *out_gpu)
+static inline uint32_t svbo_key_hash(const uint8_t *ptr, uint32_t bytes, uint32_t stride)
+{
+    return (uint32_t)(((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 15) ^
+                      (bytes * 2654435761u) ^ (stride * 40503u));
+}
+
+static int svbo_dyn_contains(const uint8_t *ptr, uint32_t bytes, uint32_t stride)
+{
+    uint32_t h0 = svbo_key_hash(ptr, bytes, stride);
+    uint32_t probe;
+    for (probe = 0; probe < 4u; probe++) {
+        uint32_t idx = (h0 + probe) & (DK_SVBO_DYN_SLOTS - 1u);
+        if (g_dk.svbo_dyn[idx].ptr == ptr &&
+            g_dk.svbo_dyn[idx].bytes == bytes &&
+            g_dk.svbo_dyn[idx].stride == stride) {
+            g_dk.svbo_dyn[idx].last_frame = g_dk.frame_id;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void svbo_dyn_mark(const uint8_t *ptr, uint32_t bytes, uint32_t stride)
+{
+    uint32_t h0 = svbo_key_hash(ptr, bytes, stride);
+    uint32_t probe, victim = h0 & (DK_SVBO_DYN_SLOTS - 1u);
+    uint32_t oldest_frame = UINT32_MAX;
+    for (probe = 0; probe < 4u; probe++) {
+        uint32_t idx = (h0 + probe) & (DK_SVBO_DYN_SLOTS - 1u);
+        if (!g_dk.svbo_dyn[idx].ptr ||
+            (g_dk.svbo_dyn[idx].ptr == ptr &&
+             g_dk.svbo_dyn[idx].bytes == bytes &&
+             g_dk.svbo_dyn[idx].stride == stride)) {
+            victim = idx;
+            break;
+        }
+        if (g_dk.svbo_dyn[idx].last_frame < oldest_frame) {
+            oldest_frame = g_dk.svbo_dyn[idx].last_frame;
+            victim = idx;
+        }
+    }
+    g_dk.svbo_dyn[victim].ptr = ptr;
+    g_dk.svbo_dyn[victim].bytes = bytes;
+    g_dk.svbo_dyn[victim].stride = stride;
+    g_dk.svbo_dyn[victim].last_frame = g_dk.frame_id;
+}
+
+static int svbo_lookup_or_upload(const uint8_t *ptr, uint32_t bytes, uint32_t stride,
+                                 uint32_t vtx_epoch, uint32_t xform, uint32_t tex0,
+                                 DkGpuAddr *out_gpu)
 {
     uint32_t h0, probe;
-    uint64_t hash;
     int empty = -1;
 
-    if (!g_dk.svbo_cpu || bytes < 512u || bytes > 524288u)
+    if (!g_dk.svbo_cpu || bytes < 512u || bytes > 524288u || vtx_epoch == 0u)
         return 0;
 
-    h0 = (uint32_t)(((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 15) ^ (bytes * 2654435761u));
+    h0 = svbo_key_hash(ptr, bytes, stride);
     for (probe = 0; probe < 4u; probe++) {
         uint32_t idx = (h0 + probe) & (DK_SVBO_SLOTS - 1u);
-        if (g_dk.svbo[idx].ptr == ptr && g_dk.svbo[idx].bytes == bytes) {
+        if (g_dk.svbo[idx].ptr == ptr &&
+            g_dk.svbo[idx].bytes == bytes &&
+            g_dk.svbo[idx].stride == stride) {
             if (g_dk.svbo[idx].is_dynamic)
                 return 0;
-            /* Once proven static across 4+ frames, verify at most once per frame. */
-            if (g_dk.svbo[idx].last_frame == g_dk.frame_id && g_dk.svbo[idx].stable_frames >= 4u) {
+            /* Same frame + identical vtx_epoch (no semaphore/notify/inline
+             * between draws) on a proven-static VB: guaranteed unchanged. */
+            if (g_dk.svbo[idx].last_frame == g_dk.frame_id &&
+                g_dk.svbo[idx].last_epoch == vtx_epoch &&
+                g_dk.svbo[idx].stable_frames >= 4u) {
+                if (__builtin_expect(g_dk.svbo_audit, 0)) {
+                    const uint8_t *cached = g_dk.svbo_cpu + (g_dk.svbo[idx].gpu - g_dk.svbo_gpu);
+                    if (memcmp(cached, ptr, bytes) != 0) {
+                        g_dk.stat_svbo_stale++;
+                        if (g_dk.stat_svbo_stale <= 40u)
+                            fprintf(stderr, "  [SVBO-STALE-FAST] f=%u bytes=%u st=%u ep=%u xf=%u tex0=0x%08X\n",
+                                    g_dk.frame_id, bytes, stride, vtx_epoch, xform, tex0);
+                    }
+                }
                 *out_gpu = g_dk.svbo[idx].gpu;
                 g_dk.stat_svbo_hits++;
                 return 1;
             }
-            hash = svbo_hash8(ptr, bytes);
-            if (g_dk.svbo[idx].hash == hash) {
-                if (g_dk.svbo[idx].last_frame != g_dk.frame_id && g_dk.svbo[idx].stable_frames < 255u)
-                    g_dk.svbo[idx].stable_frames++;
-                g_dk.svbo[idx].last_frame = g_dk.frame_id;
-                *out_gpu = g_dk.svbo[idx].gpu;
-                g_dk.stat_svbo_hits++;
-                return 1;
+            {
+                int match;
+                if (bytes <= 4096u || g_dk.svbo[idx].stable_frames < 4u) {
+                    uint64_t fh = svbo_hash_full(ptr, bytes);
+                    match = (fh == g_dk.svbo[idx].full_hash);
+                } else {
+                    uint64_t sh = svbo_hash_samp(ptr, bytes);
+                    match = (sh == g_dk.svbo[idx].samp_hash);
+                }
+                if (match) {
+                    if (__builtin_expect(g_dk.svbo_audit, 0)) {
+                        const uint8_t *cached = g_dk.svbo_cpu + (g_dk.svbo[idx].gpu - g_dk.svbo_gpu);
+                        if (memcmp(cached, ptr, bytes) != 0) {
+                            g_dk.stat_svbo_stale++;
+                            if (g_dk.stat_svbo_stale <= 40u)
+                                fprintf(stderr, "  [SVBO-STALE-HASH] f=%u bytes=%u st=%u stable=%u ep=%u xf=%u tex0=0x%08X\n",
+                                        g_dk.frame_id, bytes, stride, g_dk.svbo[idx].stable_frames,
+                                        vtx_epoch, xform, tex0);
+                        }
+                    }
+                    if (g_dk.svbo[idx].last_frame != g_dk.frame_id && g_dk.svbo[idx].stable_frames < 255u)
+                        g_dk.svbo[idx].stable_frames++;
+                    g_dk.svbo[idx].last_frame = g_dk.frame_id;
+                    g_dk.svbo[idx].last_epoch = vtx_epoch;
+                    *out_gpu = g_dk.svbo[idx].gpu;
+                    g_dk.stat_svbo_hits++;
+                    return 1;
+                }
             }
-            /* Guest CPU modified this buffer: mark dynamic and stream via ring
-             * so we never overwrite an in-flight static GPU VBO. */
+            /* Guest CPU modified this buffer: mark dynamic permanently across
+             * bank flips and stream via the triple-buffered upload ring. */
             g_dk.svbo[idx].is_dynamic = 1;
+            svbo_dyn_mark(ptr, bytes, stride);
             return 0;
         }
         if (!g_dk.svbo[idx].ptr && empty < 0)
             empty = (int)idx;
     }
+    /* Skip re-admitting VBs previously observed to mutate across bank flips. */
+    if (svbo_dyn_contains(ptr, bytes, stride))
+        return 0;
     if (empty < 0) {
         if (g_dk.svbo_used >= (DK_SVBO_SLOTS * 3u) / 4u)
             g_dk.svbo_need_reset = 1;
         return 0;
     }
     {
-        uint32_t off = align_up(g_dk.svbo_off, 16u);
+        /* 128-byte Maxwell GPU L2 cache-line alignment so new uploads never
+         * share an L2 cache line with an adjacent in-flight static VBO. */
+        uint32_t off = align_up(g_dk.svbo_off, 128u);
         uint32_t bank_base = g_dk.svbo_bank * DK_SVBO_BANK_SZ;
+        uint64_t fh, sh;
         if (off > DK_SVBO_BANK_SZ || bytes > DK_SVBO_BANK_SZ - off) {
             g_dk.svbo_need_reset = 1;
             return 0;
         }
-        hash = svbo_hash8(ptr, bytes);
+        fh = svbo_hash_full(ptr, bytes);
+        sh = (bytes > 4096u) ? svbo_hash_samp(ptr, bytes) : fh;
         memcpy(g_dk.svbo_cpu + bank_base + off, ptr, bytes);
         g_dk.svbo_off = off + bytes;
         g_dk.svbo_used++;
         g_dk.svbo[empty].ptr = ptr;
         g_dk.svbo[empty].bytes = bytes;
+        g_dk.svbo[empty].stride = stride;
         g_dk.svbo[empty].last_frame = g_dk.frame_id;
+        g_dk.svbo[empty].last_epoch = vtx_epoch;
         g_dk.svbo[empty].is_dynamic = 0;
         g_dk.svbo[empty].stable_frames = 0;
-        g_dk.svbo[empty].hash = hash;
+        g_dk.svbo[empty].full_hash = fh;
+        g_dk.svbo[empty].samp_hash = sh;
         g_dk.svbo[empty].gpu = g_dk.svbo_gpu + bank_base + off;
         g_dk.svbo_dirty = 1;
         *out_gpu = g_dk.svbo[empty].gpu;
@@ -692,6 +833,11 @@ static void cmdbuf_flush_midframe(void)
         dkQueueSubmitCommands(g_dk.queue, list);
         dkQueueFlush(g_dk.queue);
     }
+    /* Advance upload ring past Maxwell's 128B L2 cache line & invalidate L2
+     * at the start of the continued list so concurrent GPU reads from List 1
+     * cannot leave stale pre-write L2 lines overlapping List 2 writes. */
+    g_dk.upload.off = align_up(g_dk.upload.off, 256u);
+    dkCmdBufBarrier(g_dk.cb, DkBarrier_None, DkInvalidateFlags_L2Cache);
     g_dk.sub_draws = 0;
     g_dk.stat_submits++;
 }
@@ -895,6 +1041,7 @@ static int dk_init(void)
     e = getenv("RECOMP_DK_FLIP_Y");      g_dk.flip_y = (e && e[0] == '1');
     e = getenv("RECOMP_DK_TILED_CACHE"); g_dk.tiled_cache_on = !(e && e[0] == '0');
     e = getenv("RECOMP_DK_Z_COMPRESS");  g_dk.z_compress_on = !(e && e[0] == '0');
+    e = getenv("RECOMP_DK_SVBO_AUDIT");  g_dk.svbo_audit = (e && e[0] == '1');
     e = getenv("RECOMP_DK_SWAP_INTERVAL");
     if (e && e[0] && strcmp(e, "auto") != 0) {
         g_dk.swap_interval_auto = 0;
@@ -1574,6 +1721,7 @@ static void build_psh_key(const uint32_t *r, Nv2aPshKey *k)
     k->final1 = r[0x28C / 4];
     k->shader_program = r[0x1E70 / 4];
     k->other_input = r[0x1E78 / 4];
+    dk_canonicalize_psh_words((uint32_t *)k);
 }
 
 static inline uint32_t fast_psh_hash(const Nv2aPshKey *k)
@@ -2105,15 +2253,18 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
             else
                 fs_mode = 2;
         }
+        uint32_t sh_canon = sh_prog & 0xFFFFFu;
+        uint32_t omask = ((((sh_canon >> 10) & 0x1Fu) == 15u || ((sh_canon >> 10) & 0x1Fu) == 16u) ? 0x000F0000u : 0u)
+                       | ((((sh_canon >> 15) & 0x1Fu) == 15u || ((sh_canon >> 15) & 0x1Fu) == 16u) ? 0x00F00000u : 0u);
         int same_fs = g_dk.last_fs_valid &&
                       g_dk.last_fs_mode == fs_mode &&
                       g_dk.last_fs_pk.control == ctl &&
                       g_dk.last_fs_pk.final0 == r[0x288 / 4] &&
                       g_dk.last_fs_pk.final1 == r[0x28C / 4] &&
-                      g_dk.last_fs_pk.shader_program == sh_prog &&
-                      g_dk.last_fs_pk.other_input == r[0x1E78 / 4];
+                      g_dk.last_fs_pk.shader_program == sh_canon &&
+                      g_dk.last_fs_pk.other_input == (r[0x1E78 / 4] & omask);
         if (same_fs) {
-            uint32_t s, nst = ctl & 0xFu;
+            uint32_t s, nst = ctl & 0xFFu;
             if (nst > 8u) nst = 8u;
             for (s = 0; s < nst; s++) {
                 if (g_dk.last_fs_pk.color_icw[s] != r[0xAC0 / 4 + s] ||
@@ -2260,13 +2411,29 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
                             g_dk.vcache[k].ptr == ptr &&
                             g_dk.vcache[k].stride == stride &&
                             g_dk.vcache[k].bytes >= bytes) {
+                            if (g_dk.svbo_audit) {
+                                const uint8_t *ccpu = NULL;
+                                if (g_dk.vcache[k].gpu >= g_dk.upload.gpu &&
+                                    g_dk.vcache[k].gpu + bytes <= g_dk.upload.gpu + g_dk.upload.size)
+                                    ccpu = g_dk.upload.cpu + (g_dk.vcache[k].gpu - g_dk.upload.gpu);
+                                else if (g_dk.vcache[k].gpu >= g_dk.svbo_gpu &&
+                                         g_dk.vcache[k].gpu + bytes <= g_dk.svbo_gpu + DK_SVBO_MEM_SZ)
+                                    ccpu = g_dk.svbo_cpu + (g_dk.vcache[k].gpu - g_dk.svbo_gpu);
+                                if (ccpu && memcmp(ccpu, ptr, bytes) != 0) {
+                                    g_dk.stat_vcache_stale++;
+                                    if (g_dk.stat_vcache_stale <= 20u)
+                                        fprintf(stderr, "  [VCACHE-STALE] f=%u bytes=%u st=%u ep=%u xf=%u tex0=0x%08X\n",
+                                                g_dk.frame_id, bytes, stride, b->vtx_epoch, b->xform, b->tex_va[0]);
+                                }
+                            }
                             gpu = g_dk.vcache[k].gpu;
                             bytes = g_dk.vcache[k].bytes;
                             found = 1;
                         }
                     }
 
-                    if (!found && svbo_lookup_or_upload(ptr, bytes, &gpu)) {
+                    if (!found && !b->is_inline &&
+                        svbo_lookup_or_upload(ptr, bytes, stride, b->vtx_epoch, b->xform, b->tex_va[0], &gpu)) {
                         found = 1;
                         if (b->vtx_epoch != 0) {
                             uint32_t k = (uint32_t)(((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 14)) & (DK_VCACHE_SZ - 1u);
@@ -2981,6 +3148,9 @@ void nv2a_dk_prof_stats(double secs, char *out, size_t n)
     dk_shader_stats(g_dk.sh, &loaded, &total, &miss, &cused, &ccap);
     dk_tex_take_stats(g_dk.tex, &tx_st, &tx_fast, &tx_hs, &tx_hf, &tx_up);
     nv2a_pb_prof_stats(dframes, pb_buf, sizeof(pb_buf));
+    if (__builtin_expect(g_dk.svbo_audit, 0))
+        fprintf(stderr, "  [SVBO-AUDIT] total stale_svbo=%u stale_vcache=%u\n",
+                g_dk.stat_svbo_stale, g_dk.stat_vcache_stale);
     snprintf(out, n,
              "DK %.1f/s %ux%u%s dr=%u(ez=%u lz=%u sub=%u) rb=%u zc=%u cl=%u bl=%u up=%uK/%uK svbo=%uK(h=%u f=%u) cmd=%uK vsc=%u/%u pool=%uK sh=%u/%u m=%u exec=%d%% | cpu=%.2fms/f(sf=%.2f tx=%.2f sh=%.2f vx=%.2f ub=%.2f st=%.2f dr=%.2f cl=%.2f fl=%.2f) tx(st=%u fa=%u hs=%u hf=%u up=%u) | %s",
              secs > 0.0 ? (double)dframes / secs : 0.0,

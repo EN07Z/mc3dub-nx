@@ -492,8 +492,12 @@ layout(binding = 0) uniform sampler2D t0;
 layout(location = 0) out vec4 fragColor;
 void main() {
     /* Graceful textured fallback for any unseen NV2A combiner key (still logged to progcache_missing.bin). */
-    vec4 tex = texture(t0, vT0.xy * u_tscale[0].xy);
-    fragColor = tex * vD0;
+    float w0 = mix(1.0, vT0.w, step(1e-8, abs(vT0.w)));
+    vec4 tex = texture(t0, vT0.xy * (u_tscale[0].xy / w0));
+    fragColor = clamp(tex * vD0, 0.0, 1.0);
+    float ar = fragColor.a * 255.0;
+    int cmp = int(ar < u_alpha_ref) | (int(ar == u_alpha_ref) << 1) | (int(ar > u_alpha_ref) << 2);
+    if ((u_alpha_func & cmp) == 0) discard;
 }
 """,
     ),

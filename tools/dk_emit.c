@@ -360,7 +360,8 @@ int main(int argc, char **argv)
             }
         }
 
-        {
+        if (rec.pk.control != 0xFFFFFFFFu) {
+            dk_canonicalize_psh_words((uint32_t *)&rec.pk);
             uint64_t fk = dk_game_fs_key(&rec.pk, sizeof rec.pk);
             if (seen_add(seen_fs, &n_fs, 16384, fk)) {
                 int n = emit_fs_dk(&rec.pk, 0, glsl, sizeof glsl);

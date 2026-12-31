@@ -393,6 +393,10 @@ void switch_boot(void)
 /* Hardware display VSync relay (viGetDisplayVsyncEvent)               */
 /* ------------------------------------------------------------------ */
 
+static Service       s_vsync_vi_root;
+static Service       s_vsync_disp_svc;
+static u64           s_vsync_disp_id;
+static int           s_vsync_own_disp;
 static ViDisplay     s_vsync_disp;
 static Event         s_vsync_ev;
 static Thread        s_vsync_thread;
@@ -403,6 +407,74 @@ static volatile u32  s_vsync_seq;
 static volatile u64  s_vsync_last_tick;
 static volatile int  s_vsync_healthy;
 static void        (*s_vsync_wake_cb)(void);
+
+/* Open a dedicated vi:u -> IApplicationDisplayService session so our
+ * OpenDisplay("Default") never collides with libnx __nx_win_init()'s already-
+ * opened display (which returns 0x1272 AlreadyOpened on Horizon OS and uses a
+ * non-zero display_id that cannot be probed via libnx's shared VI session). */
+static Result vsync_open_dedicated_vi(Event *ev_out)
+{
+    Result rc;
+    u32 policy = 0;
+    ViDisplayName dname;
+    Handle ev_h = INVALID_HANDLE;
+
+    memset(&s_vsync_vi_root, 0, sizeof(s_vsync_vi_root));
+    memset(&s_vsync_disp_svc, 0, sizeof(s_vsync_disp_svc));
+    s_vsync_disp_id = 0;
+    s_vsync_own_disp = 0;
+
+    rc = smGetService(&s_vsync_vi_root, "vi:u");
+    if (R_FAILED(rc))
+        return rc;
+
+    /* IApplicationRootService::GetDisplayService (cmd 0) */
+    rc = serviceDispatchIn(&s_vsync_vi_root, 0, policy,
+                           .out_num_objects = 1,
+                           .out_objects = &s_vsync_disp_svc);
+    if (R_FAILED(rc)) {
+        serviceClose(&s_vsync_vi_root);
+        return rc;
+    }
+
+    /* IApplicationDisplayService::OpenDisplay (cmd 1010) */
+    memset(&dname, 0, sizeof(dname));
+    strncpy(dname.data, "Default", sizeof(dname.data) - 1);
+    rc = serviceDispatchInOut(&s_vsync_disp_svc, 1010, dname, s_vsync_disp_id);
+    if (R_FAILED(rc)) {
+        serviceClose(&s_vsync_disp_svc);
+        serviceClose(&s_vsync_vi_root);
+        return rc;
+    }
+    s_vsync_own_disp = 1;
+
+    /* IApplicationDisplayService::GetDisplayVsyncEvent (cmd 5202) */
+    rc = serviceDispatchIn(&s_vsync_disp_svc, 5202, s_vsync_disp_id,
+                           .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+                           .out_handles = &ev_h);
+    if (R_FAILED(rc) || ev_h == INVALID_HANDLE) {
+        serviceDispatchIn(&s_vsync_disp_svc, 1020, s_vsync_disp_id);
+        s_vsync_own_disp = 0;
+        serviceClose(&s_vsync_disp_svc);
+        serviceClose(&s_vsync_vi_root);
+        return R_FAILED(rc) ? rc : MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+
+    eventLoadRemote(ev_out, ev_h, true);
+    return 0;
+}
+
+static void vsync_close_dedicated_vi(void)
+{
+    if (s_vsync_own_disp) {
+        serviceDispatchIn(&s_vsync_disp_svc, 1020, s_vsync_disp_id);
+        s_vsync_own_disp = 0;
+    }
+    if (serviceIsActive(&s_vsync_disp_svc))
+        serviceClose(&s_vsync_disp_svc);
+    if (serviceIsActive(&s_vsync_vi_root))
+        serviceClose(&s_vsync_vi_root);
+}
 
 static void vsync_relay_main(void *arg)
 {
@@ -448,6 +520,7 @@ int switch_vsync_start(void (*wake_cb)(void))
 {
     const char *e = getenv("RECOMP_NX_HW_VSYNC");
     Result rc;
+    const char *via = "vi:u";
 
     if (e && e[0] == '0') {
         printf("[switch] hardware VSync lock disabled (RECOMP_NX_HW_VSYNC=0)\n");
@@ -456,42 +529,45 @@ int switch_vsync_start(void (*wake_cb)(void))
     if (s_vsync_started)
         return 1;
 
-    rc = viInitialize(ViServiceType_Default);
+    rc = vsync_open_dedicated_vi(&s_vsync_ev);
     if (R_FAILED(rc)) {
-        printf("[switch] hw VSync: viInitialize failed (0x%X), using monotonic clock\n", rc);
-        return 0;
-    }
-    s_vsync_vi_inited = 1;
-
-    memset(&s_vsync_disp, 0, sizeof(s_vsync_disp));
-    rc = viOpenDefaultDisplay(&s_vsync_disp);
-    if (R_FAILED(rc)) {
-        /* libnx's __nx_win_init() already opened "Default" on this VI session
-         * (returning 0x1272 AlreadyOpened). Attach directly to the existing
-         * display ID (0 on Horizon/Ryujinx; probe 0..1) without closing it. */
-        Result ev_rc = rc;
-        u64 id;
-        for (id = 0; id < 2; id++) {
-            memset(&s_vsync_disp, 0, sizeof(s_vsync_disp));
-            s_vsync_disp.display_id = id;
-            s_vsync_disp.initialized = true;
-            ev_rc = viGetDisplayVsyncEvent(&s_vsync_disp, &s_vsync_ev);
-            if (R_SUCCEEDED(ev_rc))
-                break;
-        }
-        if (R_FAILED(ev_rc)) {
-            printf("[switch] hw VSync: open=0x%X ev=0x%X, using monotonic clock\n", rc, ev_rc);
-            viExit();
-            s_vsync_vi_inited = 0;
-            return 0;
-        }
-    } else {
-        rc = viGetDisplayVsyncEvent(&s_vsync_disp, &s_vsync_ev);
+        Result rc_ded = rc;
+        via = "libnx-vi";
+        rc = viInitialize(ViServiceType_Default);
         if (R_FAILED(rc)) {
-            printf("[switch] hw VSync: viGetDisplayVsyncEvent failed (0x%X), using monotonic clock\n", rc);
-            viExit();
-            s_vsync_vi_inited = 0;
+            printf("[switch] hw VSync: vi:u=0x%X viInit=0x%X, using monotonic clock\n", rc_ded, rc);
             return 0;
+        }
+        s_vsync_vi_inited = 1;
+
+        memset(&s_vsync_disp, 0, sizeof(s_vsync_disp));
+        rc = viOpenDefaultDisplay(&s_vsync_disp);
+        if (R_FAILED(rc)) {
+            Result ev_rc = rc;
+            u64 id;
+            for (id = 0; id < 2; id++) {
+                memset(&s_vsync_disp, 0, sizeof(s_vsync_disp));
+                s_vsync_disp.display_id = id;
+                s_vsync_disp.initialized = true;
+                ev_rc = viGetDisplayVsyncEvent(&s_vsync_disp, &s_vsync_ev);
+                if (R_SUCCEEDED(ev_rc))
+                    break;
+            }
+            if (R_FAILED(ev_rc)) {
+                printf("[switch] hw VSync: vi:u=0x%X open=0x%X ev=0x%X, using monotonic clock\n",
+                       rc_ded, rc, ev_rc);
+                viExit();
+                s_vsync_vi_inited = 0;
+                return 0;
+            }
+        } else {
+            rc = viGetDisplayVsyncEvent(&s_vsync_disp, &s_vsync_ev);
+            if (R_FAILED(rc)) {
+                printf("[switch] hw VSync: vi:u=0x%X ev=0x%X, using monotonic clock\n", rc_ded, rc);
+                viExit();
+                s_vsync_vi_inited = 0;
+                return 0;
+            }
         }
     }
 
@@ -505,13 +581,17 @@ int switch_vsync_start(void (*wake_cb)(void))
     if (R_FAILED(rc) || R_FAILED(rc = threadStart(&s_vsync_thread))) {
         printf("[switch] hw VSync: thread start failed (0x%X), using monotonic clock\n", rc);
         eventClose(&s_vsync_ev);
-        viExit();
-        s_vsync_vi_inited = 0;
+        vsync_close_dedicated_vi();
+        if (s_vsync_vi_inited) {
+            viExit();
+            s_vsync_vi_inited = 0;
+        }
         return 0;
     }
 
     s_vsync_started = 1;
-    printf("[switch] hardware display VSync lock active (viGetDisplayVsyncEvent, Core 2 prio 0x2A)\n");
+    printf("[switch] hardware display VSync lock active (%s disp=%llu, Core 2 prio 0x2A)\n",
+           via, (unsigned long long)s_vsync_disp_id);
     return 1;
 }
 
@@ -539,8 +619,7 @@ void switch_vsync_stop(void)
         eventClose(&s_vsync_ev);
         s_vsync_started = 0;
     }
-    /* Leave the default ViDisplay open for libnx's __nx_win_exit; only drop
-     * our viInitialize reference count. */
+    vsync_close_dedicated_vi();
     if (s_vsync_vi_inited) {
         viExit();
         s_vsync_vi_inited = 0;

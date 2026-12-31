@@ -150,6 +150,10 @@ typedef struct {
      * and equal direct[] pointers read the same vertex bytes, so a back end
      * may reuse what it uploaded for the first (instancing). */
     uint32_t        vtx_epoch;
+    /* Nonzero when direct[].ptr points into the transient inline-vertex
+     * staging buffer (reused on every inline/immediate draw; must never be
+     * cached across draws or frames). */
+    uint8_t         is_inline;
 } Nv2aRawBatch;
 
 /* Resolve a DMA offset the title programmed (texture, surface) to a guest VA. */

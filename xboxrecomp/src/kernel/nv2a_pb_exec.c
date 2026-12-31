@@ -3555,6 +3555,7 @@ static void raw_batch_ex(uint32_t lo, uint32_t nv, int trivial_seq)
     if (s_gpu.inline_active)
         s_vtx_epoch++;                          /* the payload buffer is reused */
     rb.vtx_epoch = s_vtx_epoch;
+    rb.is_inline = (uint8_t)(s_gpu.inline_active != 0);
     if (s_gpu.inline_active)
         s_vtx_epoch++;
     rb.vp_prog_gen = s_vp.prog_gen ? s_vp.prog_gen : 1;

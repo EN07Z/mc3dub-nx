@@ -18,13 +18,13 @@ This repository contains no game files. You need your own copy of the original X
 **Updating from an earlier build:**
 - **Universal NRO (`r16`+):** `mc3remix-nx.nro` runs both PAL Europe and NTSC-U USA discs from `game/` (and selects the USA branch variant `0x001525FC` at runtime; older `game-eur/` / `game-usa/` folders are still detected). Delete any older `mc3remix-nx-eur.nro` so hbmenu doesn't list two entries.
 - **Folder rename (`r13`+ / `r16`+):** the Switch folder is `sdmc:/switch/mc3remix-nx/` (previously `mcdub3remix-nx/`), and the disc folder is now `game/` (previously `game-eur/`). Rename your existing folders to keep your saves and `mcdub3remix_env.txt`.
-- **Shader pack:** `shaders/mc3dub.dkpk` must sit next to the NRO (`199` precompiled Maxwell DKSH modules, `351.8 KiB`). Replace it whenever a release notes an updated pack (`r11`+).
+- **Shader pack:** `shaders/mc3dub.dkpk` must sit next to the NRO (`381` precompiled Maxwell DKSH modules, `477.0 KiB`). Replace it whenever a release notes an updated pack (`r11`, `r21`, `r23`).
 - **Saves:** Xbox profiles live in `UDATA/54540079/` inside `game/`. Original Xbox saves (`.gsx` / `.mc3`) can be imported with `make import-save` and synced over FTP with `make save-sync-down` / `make save-sync-up` (PS2 saves are not compatible).
 
 Features:
 
 - Locked **30 FPS** during races on real Nintendo Switch hardware (**`1280×720`** handheld with `scale=1.5` → `1365×720` square-pixel RT, **`1920×1080`** docked with `scale=2.25` → `2048×1080` square-pixel RT), live dock/undock and ReverseNX-RT reconfiguration, and official stock handheld `384 MHz` GPU tier (`0x00020004`, `RECOMP_NX_GPU_384=1`).
-- **Native Deko3D Maxwell renderer** (`xboxrecomp/src/nv2a_dk/`): zero Mesa/EGL/GL/`drm_nouveau` dependencies, precompiled offline DKSH shader pack (`shaders/mc3dub.dkpk`, `199` modules, `351.8 KiB`, dual Early-Z + alpha-test variants), Maxwell Tiled Cache, `Z24S8` `HwCompression`, streaming ring UBOs, `24 MiB` persistent GPU static VBO cache, native 2D mipmaps & 6-face dynamic reflection cubemaps, FXAA Console + CAS sharpening, and `3×12` (72-tap) steady 4:3 auto-fill.
+- **Native Deko3D Maxwell renderer** (`xboxrecomp/src/nv2a_dk/`): zero Mesa/EGL/GL/`drm_nouveau` dependencies, precompiled offline DKSH shader pack (`shaders/mc3dub.dkpk`, `381` modules, `477.0 KiB`, 4-variant Early-Z + canonical combiner keys), Maxwell Tiled Cache, `Z24S8` `HwCompression`, streaming ring UBOs, dual-bank `2×16 MiB` zero-stall GPU static VBO cache, native 2D mipmaps & 6-face dynamic reflection cubemaps, FXAA Console + CAS sharpening, and `3×12` (72-tap) steady 4:3 auto-fill.
 - **Core 0 AArch64 native optimizations** (`src/games/remix/recomp_fast_nx.c`, `tools/opt_gen_nx.py`): fixed `x27`/`x28` register ABI trampoline (`0` `mrs tpidrro_el0` reads in hot paths), `53` `-O3 -ffp-contract=off` native C/NEON overrides (`~39%` of Core 0 self time), `871` inlined `_ftol2`/`cvttss2si` call sites, `11,167` stripped `RECOMP_PREEMPT()` sites, Cortex-A57 `.text.hot` packing (`484` top racing & timer-DPC functions), dedicated 3-core pinning (`RECOMP_NX_PIN=1`), and directed 16-slot GIL condvars (`28.06 MB` `.text`, `33.3 MB` NRO).
 - **SaltyNX overlay compatibility** (`src/switch_saltynx.{h,c}`): works with Status Monitor Overlay and ReverseNX-RT (`nwindowSetTransform(0)` + 1 Hz heartbeat; `RECOMP_SALTYNX=0` turns it off).
 - **Native Bink video & XACT/WMA audio**: FFmpeg-decoded intro/cutscene movies with synchronized sound and GPU upscaling, plus optimized APU mixing (`4096`-entry LUT, cached LPF, `-O3`).
@@ -36,7 +36,7 @@ Features:
 ## Building
 
 - [CONTRIBUTING.md](CONTRIBUTING.md): toolchain setup, lifting, building, and repository layout.
-- [docs/mc3dub-notes.md](docs/mc3dub-notes.md): Deko3D port architecture, reference-port notes, release history (`r1` through `r13`), and open console checks.
+- [docs/mc3dub-notes.md](docs/mc3dub-notes.md): Deko3D port architecture, reference-port notes, release history (`r1` through `r23`), and open console checks.
 - [docs/progress.md](docs/progress.md): chronological build, RenderDoc diagnosis, profiling, and verification log.
 - [docs/upstream.md](docs/upstream.md): upstream toolkit and port tracking.
 - [switch/mcdub3_env.example.txt](switch/mcdub3_env.example.txt): full runtime settings reference.

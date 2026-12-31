@@ -305,6 +305,43 @@
 - Renamed GitHub repository from `EN07Z/mc3dub-nx` to `EN07Z/mc3remix-nx` and updated local `origin` remote URL.
 - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r13-deko3d-rebrand\switch\mc3remix-nx\mc3remix-nx-eur.nro`.
 
+### 2026-12-31 — `r23-deko3d-svbo-fix` (Random Screen-Space Geometry Artifacts, Canonical Shader Pack & Dedicated `vi:u` VSync)
+- **User reports on `r22-deko3d-framepace-fix`** (two real-Switch 720p gameplay videos + 38-minute Switch log `mcdub3remix_log.txt`):
+  1. **Video 1 (`2026123101001301_c.mp4`, 300 frames)**: 21 glitched frames (`f=36..103`) flashed monochrome additive radial stripes radiating from `(0, 3)` with `U(x, y) = 5.478 * x / (y - 3)` — pixel peaks at `y=160` stayed locked to `[120, 149, 177, 205, 232, 261, 289, 317]` within 1 px across all 17 tested glitched frames regardless of speed/camera angle (170 MPH straight, 120 MPH drifting, 5 MPH facing a wall; exact `2.0×` additive stacking on `f=49`), drawn after 3D world and beneath HUD.
+  2. **Video 2 (`2026123103024600...mp4`, 97 frames)**: on `f=30..31` and again 54 frames later on `f=84..90`, a giant translucent reddish-brown polygon with two razor-sharp straight edges meeting at `(0, 440)` (`(0,440)→(530,0)` and `(0,440)→(980,720)`) stayed **100% pixel-frozen in screen space** across 60 frames while driving 150 MPH down Mission Beach, drawn under the HUD.
+  3. **38-minute Switch log**: also flagged `MISSING SHADER key=0x4198cb199bf239b8 stage=VS` (`RChm`) + 9 missing FS keys (including `0xbcf8040bab908957`), 12 SVBO bank flips (`f=12`), and `[switch] hardware VSync unavailable (open=0x1272 ev=0xE72)` on real Horizon OS.
+- **Root causes diagnosed (quantitative frame forensics + live `memcmp` audit in Ryujinx `r23_svbo_audit2`)**:
+  1. **Five Static VBO Cache (`svbo_lookup_or_upload`) stale-vertex bugs causing BOTH videos' artifacts (`xboxrecomp/src/nv2a_dk/nv2a_dk.c`, `nv2a_backend.h`, `nv2a_pb_exec.c`)**:
+     - `svbo_lookup_or_upload()` cached `s_gpu.inline_buf` (`s_gpu.inline_active == 1`), even though `nv2a_pb_exec.c:3353` reuses the single host `&s_gpu.inline_buf[0]` pointer for EVERY inline/immediate draw (all `XYZRHW` glow/flare/smoke billboards, 1536-byte light streaks, HUD/UI draws). Once any static inline draw of size `N` reached `stable_frames >= 4`, later dynamic inline draws of the same size in the same frame skipped hashing (`last_frame == g_dk.frame_id && stable_frames >= 4`) and rendered the first draw's frozen screen-space vertices under the second draw's shader/stride/texture (`tex_15053` `U=0,V=0 REPEAT` in Video 1; translucent polygon in Video 2).
+     - Sparse 8-qword `svbo_hash8` (64 B out of up to 512 KiB) missed vertex mutations — caught red-handed live in `r23_svbo_audit2` (`[SVBO-STALE-HASH]` on consecutive frames `f=1868` & `f=1869`, `bytes=1632, stride=24, stable=0→1, xf=1, tex0=0x828CFA00`).
+     - Same-frame skip ignored `b->vtx_epoch` (mid-frame guest semaphore/notify updates) and SVBO slot lookup omitted `stride` (allowing stride aliasing).
+     - `svbo_need_reset` called `memset(g_dk.svbo, 0)` on every bank flip (`f=12` in the 38-min Switch log), wiping `is_dynamic = 0` so mutated dynamic/inline buffers repeatedly re-entered SVBO.
+  2. **Maxwell 128 B L2 cache-line straddling across `cmdbuf_flush_midframe()` (`nv2a_dk.c`)**: `svbo_off` and `upload.off` were 16 B aligned (`CpuUncached | GpuCached`) without aligning past a 128 B cache line or invalidating GPU L2 between split command lists.
+  3. **Spurious + genuine missing shaders (`dk_pack.h`, `tools/dk_emit.c`, `tools/dk_shaders.py`, `nv2a_dk.c`)**: 64 previously cached `ProgRec`s carried stale non-zero register words in inactive combiner stages `i >= nst` causing false FS key misses; 7 XBE `0x2078` VPs (including `RChm`, identical `USA=19 EUR=19 diff=0`) were absent from `progcache.bin`; `0xbcf8040bab908957` was captured live in `r23_svbo_audit2/progcache_missing.bin`.
+  4. **Real-Switch `viGetDisplayVsyncEvent` `open=0x1272 ev=0xE72` (`src/switch_nx.c`)**: libnx's `__nx_win_init()` already opens `"Default"` on the shared VI session with a non-zero `display_id` on real Horizon OS, so probing `display_id = 0..1` returned `0xE72`.
+- **Fixes implemented (100% pixel-identical)**:
+  1. **SVBO hardening (`nv2a_backend.h`, `nv2a_pb_exec.c`, `nv2a_dk.c`)**:
+     - Added `uint8_t is_inline` to `Nv2aRawBatch` (`rb.is_inline = (uint8_t)(s_gpu.inline_active != 0)`) and excluded `b->is_inline` and `b->vtx_epoch == 0` from SVBO completely (always streamed via triple-buffered `upload` ring).
+     - Replaced `svbo_hash8` with 4-way unrolled full-buffer 64-bit `svbo_hash_full` (for `bytes <= 4096` AND all 4 probation frames of larger VBs) + 64-point odd-stride `svbo_hash_samp` (for proven-static `> 4096` VBs).
+     - Keyed SVBO by `(ptr, bytes, stride)`, gated same-frame fast hits on `last_frame == g_dk.frame_id && last_epoch == vtx_epoch && stable_frames >= 4u`, and added a persistent 2048-slot `svbo_dyn[]` blacklist that survives `svbo_need_reset` bank flips.
+     - Aligned `svbo_off` to `128u`, aligned `upload.off` to `256u` in `cmdbuf_flush_midframe()` with `dkCmdBufBarrier(g_dk.cb, DkBarrier_None, DkInvalidateFlags_L2Cache)`, and kept zero-overhead optional `RECOMP_DK_SVBO_AUDIT=1` live verification.
+  2. **Canonical `Nv2aPshKey` + 381-module `mc3dub.dkpk` (`dk_pack.h`, `tools/dk_emit.c`, `tools/dk_shaders.py`, `nv2a_dk.c`)**:
+     - Added shared `dk_canonicalize_psh_words(uint32_t w[37])` zeroing unused stages `i >= nst`, masking `shader_program &= 0xFFFFFu`, and masking `other_input` to stages 2/3 using modes 15/16.
+     - Supported VS-only `ProgRec` seeds (`rec.pk.control == 0xFFFFFFFFu`) in `tools/dk_emit.c` and compiled all 7 missing XBE `0x2078` VPs (including `RChm`) + live-captured `0xbcf8040bab908957` into **`mc3dub.dkpk` = 381 DKSH modules (`488,448 B` / `477.0 KiB`, 0 failures)**.
+     - Hardened `fixed:fs_fallback` with branchless projective `vT0.w` divide and branchless 3-bit alpha-test.
+  3. **Dedicated `vi:u` HW VSync session (`src/switch_nx.c`)**:
+     - Added `vsync_open_dedicated_vi()` / `vsync_close_dedicated_vi()` opening an independent `vi:u` → `GetDisplayService(cmd 0)` → `OpenDisplay("Default", cmd 1010)` → `GetDisplayVsyncEvent(cmd 5202)` session (independent of libnx's shared VI session, clean `CloseDisplay(1020)` teardown, fallback to libnx `vi` only if `vi:u` fails).
+- **Build & Live Verification (`r23_verify_fixed`, 131s San Diego Ordered Race with `RECOMP_DK_SVBO_AUDIT=1`)**:
+  - Built `mc3remix-nx.nro` (`33,476,431 B`, SHA-256 `091bf2f76a108cf06e7da4246877e34d18ea2bbb22fab32afd14dc8e479a04a6`, 0 new warnings) and `mc3dub.dkpk` (`488,448 B` / `477.0 KiB`, 381 modules, SHA-256 `154a290867182ed56eb21556447ed80a79725f01fe3e96a857023056200cfc7e`).
+  - ELF / `build.ninja` audit: links `-ldeko3d` only (**0** Mesa, EGL, GL, or `drm_nouveau` libraries; `dkDeviceCreate` and `nv2a_dk_install` strongly linked).
+  - Live Ryujinx verification (`r23_verify_fixed`):
+    - `[switch] hardware display VSync lock active (vi:u disp=0, Core 2 prio 0x2A)`
+    - `[DK] loaded shader pack sdmc:/switch/mc3remix-nx/shaders/mc3dub.dkpk: 381 modules (477.0 KiB), fallbacks=1/1`
+    - **`[SVBO-AUDIT] total stale_svbo=0 stale_vcache=0`** across the entire 131s race (`118k–137k` SVBO hits/5s, `f=2` bank flips).
+    - **`m=0` missing shaders** (`sh=105/381 m=0`, no `progcache_missing.bin`), `pace=33.3(31.2/33.5/35.4 j=0)`, zero `[DK-DBG]` errors, zero GPU faults/drops.
+    - Visually inspected `05_race_start.png`, `06_drive_02.png`, `06_drive_05.png`, `06_drive_08.png`: spotless 720p San Diego racing (zero radial stripes, zero frozen polygons, clean HUD/signs/headlights/reflections).
+  - Staged release at `C:\Users\Aykhan\Documents\recomps\mc3dub\build\r23-deko3d-svbo-fix\` (NOTE: users must copy **BOTH `mc3remix-nx.nro` AND `shaders/mc3dub.dkpk`**) and updated `mc3remix-nx-installer/release/`.
+
 ### 2026-12-30 — `r22-deko3d-framepace-fix` (30 FPS Microstutter Elimination & Music Loudness Audit)
 - **User report**:
   1. `"port has some microstutters during gameplay on Nintendo Switch, while maintaining stable 30 frames per second"`
