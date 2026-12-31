@@ -13,7 +13,7 @@ This repository contains no game files. You need your own copy of the original X
 1. Open the web installer: **https://en07z.github.io/mc3remix-nx-installer/**
 2. Choose your original Xbox disc — **PAL Europe** or **NTSC-U USA** (`.iso` / `.xiso` image or extracted folder with `default.xbe`, `assets_x.dat`, `banks.dat`, and `video/`), then press **Create mc3remix-nx.zip**. Everything runs in your browser; your game files stay on your computer.
 3. Extract `mc3remix-nx.zip` to the root of your SD card (it creates `switch/mc3remix-nx/` with the universal `mc3remix-nx.nro`, `shaders/mc3dub.dkpk`, `mcdub3remix_env.txt`, and your game files).
-4. Launch `mc3remix-nx.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or create a forwarder in **Sphaira** pointing to `sdmc:/switch/mc3remix-nx/mc3remix-nx.nro`.
+4. Launch `mc3remix-nx.nro` via **Title Takeover** (hold **R** while opening an installed game), not applet mode — or in **Sphaira** find the game, press **X** → **Install Forwarder**, set **Address Space** to **39-bit**, choose **Create Forwarder**, and start it from the Home Screen.
 
 **Updating from an earlier build:**
 - **Universal NRO (`r16`+):** `mc3remix-nx.nro` runs both PAL Europe and NTSC-U USA discs from `game/` (and selects the USA branch variant `0x001525FC` at runtime; older `game-eur/` / `game-usa/` folders are still detected). Delete any older `mc3remix-nx-eur.nro` so hbmenu doesn't list two entries.
